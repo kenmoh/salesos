@@ -79,7 +79,7 @@ class TestSaleCompletionChecksOutCart:
                         "rate": 0.015,
                     }
                 ),
-            ),
+            ) as calculate_platform_fee,
             patch(
                 "app.cart.repository.get_cart_by_id", AsyncMock(return_value=cart)
             ),
@@ -103,6 +103,7 @@ class TestSaleCompletionChecksOutCart:
         call_args = mock_update_cart.call_args
         assert call_args[0][1] == cart.id
         assert call_args[0][2] == "checked_out"
+        calculate_platform_fee.assert_not_awaited()
 
     async def test_cart_not_checked_out_when_sale_not_completed(self):
         cart_id = uuid4()

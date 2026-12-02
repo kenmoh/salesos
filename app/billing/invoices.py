@@ -278,10 +278,8 @@ async def create_billing_settlement_link(
 ) -> dict:
     """Create a Flutterwave link to clear the tenant's accrued billing debt.
 
-    Mirrors the legacy ``create_settlement_payment`` but targets
-    ``merchant_subscriptions.accrued_debt`` instead of ``PlatformFeeLedger``
-    pending rows. The Flutterwave webhook (intent type ``billing_settlement``)
-    clears the debt on confirmation.
+    The Flutterwave webhook (intent type ``billing_settlement``) applies the
+    amount captured by this payment intent to the tenant's accrued debt.
     """
     import re
 

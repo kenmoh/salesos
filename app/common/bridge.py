@@ -6583,9 +6583,8 @@ async def create_or_resume_cart(
 ) -> dict:
     """Create a new shopping cart or resume an existing active one.
 
-    First checks the tenant's pending fee balance to ensure it has not
-    exceeded the maximum allowed. Then either resumes an existing active
-    cart for the session or creates a new one with a 30-minute expiry.
+    Checks subscription billing headroom, then either resumes an existing
+    active cart for the session or creates a new one with a 30-minute expiry.
 
     Args:
         tenant_id: Unique identifier of the tenant that owns the cart.
@@ -6601,15 +6600,12 @@ async def create_or_resume_cart(
         if a new cart was created).
 
     Raises:
-        ValueError: If the tenant's pending fee balance has exceeded the
-            maximum allowed threshold.
+        ValueError: If the tenant's subscription billing debt has reached its cap.
     """
-    from app.platform.fee_calculator import assert_fee_headroom
     from app.billing.fees import assert_billing_headroom
 
     sdb_payments = _get_sdb("payments")
     async with sdb_payments.session() as pay_session:
-        await assert_fee_headroom(pay_session, UUID(tenant_id))
         await assert_billing_headroom(pay_session, UUID(tenant_id))
 
     sdb = _get_sdb("cart")
@@ -7180,12 +7176,6 @@ async def checkout_cart(
     from app.sales.service import plan_sale_creation
     from app.sales.repository import create_sale as repo_create_sale, create_sale_items
     from app.tips.repository import record_tips_for_sale
-    from app.platform.fee_calculator import assert_fee_headroom
-
-    sdb_payments = _get_sdb("payments")
-    async with sdb_payments.session() as pay_session:
-        await assert_fee_headroom(pay_session, UUID(tenant_id))
-
     cart_uid = UUID(cart_id)
     tenant_uid = UUID(tenant_id)
     actor_uid = UUID(actor_id) if actor_id else None
@@ -7418,7 +7408,7 @@ async def checkout_cart(
             # ── Billing headroom: refuse the sale if the tenant cannot cover
             # the transaction fee from wallet or within the debt cap. This is
             # checked before the sale is persisted so a blocked sale costs
-            # nothing. Mirrors assert_fee_headroom for the legacy fee system.
+            # nothing.
             from app.billing.fees import resolve_fee, check_fee_affordability, money
 
             fee_base = money(subtotal) - money(discount_amount)
@@ -7947,7 +7937,6 @@ async def record_payment(
         await create_payment(session, payment)
 
         sale = await get_sale_by_id(session, UUID(sale_id))
-        fee_result = None
         was_completed = False
         if sale:
             was_completed = sale.status == "completed"
@@ -7973,17 +7962,6 @@ async def record_payment(
                     cart = await get_cart_by_id(cart_session, sale.cart_id)
                     if cart and cart.status != "checked_out":
                         await update_cart_status(cart_session, cart.id, "checked_out")
-
-            if sale.status == "completed":
-                from app.platform.fee_calculator import calculate_platform_fee, sale_fee_base
-
-                fee_result = await calculate_platform_fee(
-                    session, sale_fee_base(sale), method=method
-                )
-                pm["platform_fee"] = fee_result["platform_fee"]
-                pm["settlement_amount"] = fee_result["settlement_amount"]
-                pm["fee_rule_id"] = fee_result["rule_id"]
-                sale.payment_methods = pm
 
         else:
             sale_balance = float(amount)
@@ -8017,28 +7995,6 @@ async def record_payment(
 
         for write in outbox:
             session.add(write.to_model())
-
-        if (
-            sale
-            and sale.status == "completed"
-            and pm.get("platform_fee", 0) > 0
-        ):
-            from app.platform.models import PlatformFeeLedger
-
-            total_fee = Decimal(str(pm["platform_fee"]))
-            sale_total = Decimal(str(sale.total))
-            pay_amount = Decimal(str(amount))
-            fee_share = total_fee * (pay_amount / sale_total) if sale_total > 0 else total_fee
-            ledger = PlatformFeeLedger(
-                tenant_id=UUID(business_id),
-                sale_id=UUID(sale_id),
-                amount=float(fee_share.quantize(Decimal("0.01"))),
-                fee_type=fee_result["fee_type"],
-                rate=fee_result["rate"],
-                payment_method=method,
-                status="deducted" if method in ("card",) else "pending",
-            )
-            session.add(ledger)
 
         if sale:
             # Post the cash leg and draw down the receivable row, if the sale
@@ -8144,40 +8100,6 @@ async def record_split_payment(
             sale.status = "partial"
 
         if sale.status == "completed":
-            from app.platform.fee_calculator import calculate_fee_shares, sale_fee_base
-
-            fee_base_amount = sale_fee_base(sale)
-            fee_shares = await calculate_fee_shares(
-                session, fee_base_amount, {p["method"]: p["amount"] for p in payments}
-            )
-            pm["platform_fee"] = fee_shares["total_fee"]
-            pm["settlement_amount"] = float(
-                (Decimal(str(fee_base_amount)) - Decimal(str(fee_shares["total_fee"]))).quantize(
-                    Decimal("0.01")
-                )
-            )
-            pm["fee_rule_id"] = fee_shares["rule_id"]
-            sale.payment_methods = pm
-
-            if fee_shares["total_fee"] > 0:
-                from app.platform.models import PlatformFeeLedger
-
-                for share in fee_shares["shares"]:
-                    ledger = PlatformFeeLedger(
-                        tenant_id=UUID(business_id),
-                        sale_id=UUID(sale_id),
-                        amount=share["amount"],
-                        fee_type=share["fee_type"],
-                        rate=share["rate"],
-                        payment_method=share["method"],
-                        status=(
-                            "deducted"
-                            if share["method"] in ("card", "transfer")
-                            else "pending"
-                        ),
-                    )
-                    session.add(ledger)
-
             if not was_completed:
                 from app.common.events.outbox import OutboxWrite
                 from app.sales.events import sale_confirmed_event
@@ -8255,61 +8177,20 @@ async def suggest_even_split(sale_id: str) -> dict:
 
 
 async def _build_subaccounts_for_payment(
-    session, tenant_id: UUID, paid_amount: float, fee_base: float | None = None
+    session, tenant_id: UUID
 ) -> list[dict] | None:
-    """Build the subaccount split configuration for a payment gateway request.
-
-    Internal helper that retrieves the tenant's subaccount and calculates
-    the platform fee split parameters needed for Flutterwave payment
-    requests. Returns ``None`` when no subaccount exists or the calculated
-    platform fee is zero.
-
-    Args:
-        session: Active database session for the transaction.
-        tenant_id: Unique identifier of the tenant.
-        paid_amount: Amount the customer actually pays (tax included).
-        fee_base: Commission base (pre-tax, post-discount sale value).
-            Defaults to ``paid_amount`` for tax-free sales.
-
-    Returns:
-        A list containing a single subaccount dictionary with ``id``
-        (the subaccount code), ``transaction_charge_type`` ("percentage"
-        or "flat"), and ``transaction_charge`` (the fee rate), or ``None``
-        if no split is applicable.
-    """
+    """Route gateway payments to the tenant's subaccount without a platform fee."""
     from app.payments.repository import get_subaccount_by_tenant
-    from app.platform.fee_calculator import calculate_platform_fee
 
     sub = await get_subaccount_by_tenant(session, tenant_id)
     if not sub:
         return None
 
-    if fee_base is None:
-        fee_base = paid_amount
-
-    fee_result = await calculate_platform_fee(session, fee_base)
-    fee = fee_result["platform_fee"]
-    if fee <= 0:
-        return None
-
-    if fee_result["fee_type"] == "flat":
-        # A flat naira fee is exact regardless of how much tax is in the
-        # paid amount.
-        transaction_charge_type = "flat"
-        transaction_charge = fee
-    else:
-        # The gateway applies the percentage against the tax-inclusive
-        # amount being paid, so the rate is rescaled so that the platform
-        # still collects exactly ``fee`` naira out of ``paid_amount``.
-        base = float(fee_result["sale_total"])
-        transaction_charge_type = "percentage"
-        transaction_charge = fee / paid_amount if paid_amount > 0 else 0
-
     return [
         {
             "id": sub.subaccount_code,
-            "transaction_charge_type": transaction_charge_type,
-            "transaction_charge": transaction_charge,
+            "transaction_charge_type": "flat",
+            "transaction_charge": 0,
         }
     ]
 
@@ -8356,10 +8237,8 @@ async def initiate_card_payment(
 
         tx_ref = f"SF-{uuid4().hex[:16].upper()}"
 
-        from app.platform.fee_calculator import sale_fee_base
-
         subaccounts = await _build_subaccounts_for_payment(
-            session, UUID(business_id), float(sale.total), fee_base=sale_fee_base(sale)
+            session, UUID(business_id)
         )
 
         card_result = await flutterwave_service.create_payment_link(
@@ -8627,9 +8506,7 @@ async def initiate_payment(
     if method == "card":
         subaccounts = None
         async with sdb_payments.session() as session:
-            subaccounts = await _build_subaccounts_for_payment(
-                session, tenant_uid, float(final_total), fee_base=float(calc.taxable)
-            )
+            subaccounts = await _build_subaccounts_for_payment(session, tenant_uid)
 
         card_link_result = await flutterwave_service.create_payment_link(
             amount=final_total,
@@ -9144,10 +9021,8 @@ async def process_split_payment(
             tx_ref = f"SF-{uuid4().hex[:16].upper()}"
             expires = datetime.now(UTC) + timedelta(minutes=30)
 
-            from app.platform.fee_calculator import sale_fee_base
-
             subaccounts = await _build_subaccounts_for_payment(
-                session, UUID(business_id), total, fee_base=sale_fee_base(sale)
+                session, UUID(business_id)
             )
 
             card_result = await flutterwave_service.create_payment_link(
@@ -9216,47 +9091,6 @@ async def process_split_payment(
         elif sale.amount_paid > 0:
             sale.status = "partial"
 
-        if sale.status == "completed":
-            from app.platform.fee_calculator import calculate_fee_shares, sale_fee_base
-
-            fee_base_amount = sale_fee_base(sale)
-            fee_shares = await calculate_fee_shares(
-                session,
-                fee_base_amount,
-                {
-                    "cash": float(cash_amount),
-                    "card": float(card_amount),
-                    "transfer": float(transfer_amount),
-                },
-            )
-            pm["platform_fee"] = fee_shares["total_fee"]
-            pm["settlement_amount"] = float(
-                (Decimal(str(fee_base_amount)) - Decimal(str(fee_shares["total_fee"]))).quantize(
-                    Decimal("0.01")
-                )
-            )
-            pm["fee_rule_id"] = fee_shares["rule_id"]
-            sale.payment_methods = pm
-
-            if fee_shares["total_fee"] > 0:
-                from app.platform.models import PlatformFeeLedger
-
-                for share in fee_shares["shares"]:
-                    ledger = PlatformFeeLedger(
-                        tenant_id=UUID(business_id),
-                        sale_id=UUID(sale_id),
-                        amount=share["amount"],
-                        fee_type=share["fee_type"],
-                        rate=share["rate"],
-                        payment_method=share["method"],
-                        status=(
-                            "deducted"
-                            if share["method"] in ("card", "transfer")
-                            else "pending"
-                        ),
-                    )
-                    session.add(ledger)
-
         await _reclassify_split_cash_leg(
             session,
             business_id=business_id,
@@ -9285,8 +9119,7 @@ async def confirm_split_card_payment(
     """Confirm a card payment that was part of a split payment.
 
     Looks up the payment intent by its transaction reference, marks it as
-    completed, records the payment against the sale, and updates any
-    pending platform fee ledger entries to "deducted" status.
+    completed, and records the payment against the sale.
 
     Args:
         business_id: Unique identifier of the tenant.
@@ -9305,8 +9138,6 @@ async def confirm_split_card_payment(
         get_intent_by_reference,
         update_intent_status,
     )
-    from app.platform.models import PlatformFeeLedger
-
     sdb = _get_sdb("payments")
     async with sdb.session() as session:
         intent = await get_intent_by_reference(session, tx_ref)
@@ -9326,16 +9157,6 @@ async def confirm_split_card_payment(
             gateway_resp=gateway_data,
         )
 
-        ledger_result = await session.execute(
-            select(PlatformFeeLedger).where(
-                PlatformFeeLedger.sale_id == UUID(sale_id),
-                PlatformFeeLedger.status == "pending",
-            )
-        )
-        for ledger in ledger_result.scalars().all():
-            ledger.status = "deducted"
-            ledger.settled_at = datetime.now(UTC)
-
         await session.commit()
 
     return result
@@ -9351,8 +9172,7 @@ async def confirm_split_transfer_payment(
     """Confirm a bank transfer payment that was part of a split payment.
 
     Looks up the payment intent by its transaction reference, marks it as
-    completed, records the payment against the sale, and updates any
-    pending platform fee ledger entries to "deducted" status.
+    completed, and records the payment against the sale.
 
     Args:
         business_id: Unique identifier of the tenant.
@@ -9371,8 +9191,6 @@ async def confirm_split_transfer_payment(
         get_intent_by_reference,
         update_intent_status,
     )
-    from app.platform.models import PlatformFeeLedger
-
     sdb = _get_sdb("payments")
     async with sdb.session() as session:
         intent = await get_intent_by_reference(session, tx_ref)
@@ -9392,211 +9210,18 @@ async def confirm_split_transfer_payment(
             gateway_resp=gateway_data,
         )
 
-        ledger_result = await session.execute(
-            select(PlatformFeeLedger).where(
-                PlatformFeeLedger.sale_id == UUID(sale_id),
-                PlatformFeeLedger.status == "pending",
-            )
-        )
-        for ledger in ledger_result.scalars().all():
-            ledger.status = "deducted"
-            ledger.settled_at = datetime.now(UTC)
-
         await session.commit()
 
     return result
 
 
-async def create_settlement_payment(*, business_id: str, actor_id: str) -> dict:
-    """One Flutterwave link that settles every pending platform fee.
-
-    The link amount is the tenant's outstanding pending balance. Which ledger
-    rows belong to that money is decided here — the pending rows alive when
-    the link is created are frozen onto the intent — and the webhook flips
-    exactly those rows, so fees that accrue while the link waits for payment
-    stay out of it and keep their original pending status.
-
-    A settlement link that is still unpaid is regenerated rather than
-    stacked: pressing Clear Outstanding again mints a fresh hosted link for
-    the same intent (hosted links expire, so a stale one must never come
-    back), re-freezes the current pending rows onto it — fees that accrued
-    since the first link ride along — and bumps the reference so the fresh
-    link is unique to Flutterwave.
-    """
-    import re
-
-    from app.payments.models import PaymentIntent
-    from app.payments.repository import create_intent
-    from app.platform.models import PlatformFeeLedger
-
-    tenant_uid = UUID(business_id)
-    sdb = _get_sdb("payments")
-
-    async with sdb.session() as session:
-        open_intent = (
-            await session.execute(
-                select(PaymentIntent)
-                .where(
-                    PaymentIntent.tenant_id == tenant_uid,
-                    PaymentIntent.status == "pending",
-                    PaymentIntent.gateway_reference.like("SF-SETTLE-%"),
-                )
-                .order_by(PaymentIntent.created_at.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        pending_rows = (
-            await session.execute(
-                select(PlatformFeeLedger).where(
-                    PlatformFeeLedger.tenant_id == tenant_uid,
-                    PlatformFeeLedger.status == "pending",
-                ).order_by(PlatformFeeLedger.created_at)
-            )
-        ).scalars().all()
-
-    if not pending_rows:
-        raise ValueError("nothing_pending")
-
-    total = sum(Decimal(str(r.amount)) for r in pending_rows)
-    if total <= 0:
-        raise ValueError("nothing_pending")
-
-    from app.identity.repository import get_user_by_id as _get_user
-    owner_email = None
-    async with _get_sdb("identity").session() as session:
-        actor_user = await _get_user(session, UUID(actor_id))
-        owner_email = actor_user.email if actor_user else None
-
-    regenerated = False
-    if open_intent:
-        # Same intent, fresh link: expire the old reference, re-freeze the
-        # current pending snapshot onto it.
-        base_ref = re.sub(r"-R\d+$", "", open_intent.gateway_reference)
-        attempt = re.search(r"-R(\d+)$", open_intent.gateway_reference)
-        n = int(attempt.group(1)) + 1 if attempt else 1
-        tx_ref = f"{base_ref}-R{n}"
-        regenerated = True
-        try:
-            metadata = json.loads(open_intent.intent_metadata or "{}")
-        except (TypeError, ValueError):
-            metadata = {}
-        metadata["type"] = "settlement"
-        metadata["ledger_ids"] = [str(r.id) for r in pending_rows]
-        open_intent.amount = float(total)
-        open_intent.gateway_reference = tx_ref
-        open_intent.intent_metadata = json.dumps(metadata)
-        intent = open_intent
-    else:
-        tx_ref = f"SF-SETTLE-{uuid4().hex[:10].upper()}"
-        intent = PaymentIntent(
-            id=uuid4(),
-            tenant_id=tenant_uid,
-            sale_id=None,
-            cart_id=None,
-            method="card",
-            amount=float(total),
-            currency="NGN",
-            status="pending",
-            gateway_reference=tx_ref,
-            intent_metadata=json.dumps({
-                "type": "settlement",
-                "ledger_ids": [str(r.id) for r in pending_rows],
-                "created_by": actor_id,
-            }),
-        )
-
-    async with sdb.session() as session:
-        if regenerated:
-            intent = await session.merge(intent)
-        else:
-            await create_intent(session, intent)
-        await session.commit()
-
-    link_result = await flutterwave_service.create_payment_link(
-        amount=total,
-        tx_ref=tx_ref,
-        customer_email=owner_email or "settlements@storeflow.ng",
-        title="Clear Outstanding",
-        meta={"business_id": business_id, "intent_id": str(intent.id)},
-    )
-
-    async with sdb.session() as session:
-        row = (
-            await session.execute(
-                select(PaymentIntent).where(PaymentIntent.id == intent.id)
-            )
-        ).scalar_one()
-        row.authorization_url = link_result["link"]
-        await session.commit()
-
-    return {
-        "link": link_result["link"],
-        "amount": float(total),
-        "intent_id": str(intent.id),
-        "tx_ref": tx_ref,
-        "regenerated": regenerated,
-    }
-
-
-async def confirm_settlement_payment(
-    *, business_id: str, intent_id: str, gateway_data: dict
-) -> dict:
-    """Webhook confirm for a settlement link: flip its frozen ledger rows.
-
-    Raises ``ValueError("not_settlement")`` when the intent is an ordinary
-    checkout intent, so the webhook can fall through to the checkout
-    confirmation path unchanged.
-    """
-    from app.payments.models import PaymentIntent
-    from app.payments.repository import get_intent_by_id, update_intent_status
-    from app.platform.models import PlatformFeeLedger
-
-    sdb = _get_sdb("payments")
-    async with sdb.session() as session:
-        intent = await get_intent_by_id(session, UUID(intent_id))
-        if not intent:
-            raise ValueError("intent_not_found")
-
-        metadata = {}
-        try:
-            metadata = json.loads(intent.intent_metadata or "{}")
-        except (TypeError, ValueError):
-            metadata = {}
-        if metadata.get("type") != "settlement":
-            raise ValueError("not_settlement")
-
-        ledger_ids = {
-            UUID(sid)
-            for sid in (metadata.get("ledger_ids") or [])
-        }
-        await update_intent_status(session, intent.id, "completed", gateway_data)
-
-        cleared = 0
-        if ledger_ids:
-            ledger_result = await session.execute(
-                select(PlatformFeeLedger).where(
-                    PlatformFeeLedger.tenant_id == UUID(business_id),
-                    PlatformFeeLedger.id.in_(ledger_ids),
-                    PlatformFeeLedger.status == "pending",
-                )
-            )
-            for ledger in ledger_result.scalars().all():
-                ledger.status = "deducted"
-                ledger.settled_at = datetime.now(UTC)
-                cleared += 1
-
-        await session.commit()
-
-    return {"cleared": cleared}
-
-
 async def confirm_billing_settlement(
     *, business_id: str, intent_id: str, gateway_data: dict
 ) -> dict:
-    """Webhook confirm for a billing settlement link: clear accrued debt.
+    """Webhook confirm for a billing settlement link: apply its captured amount.
 
     The intent's ``intent_metadata.type`` must be ``billing_settlement``.
-    On confirmation, ``merchant_subscriptions.accrued_debt`` is zeroed out.
+    Debt accrued after link creation remains outstanding.
     """
     from app.payments.models import PaymentIntent
     from app.payments.repository import get_intent_by_id, update_intent_status
@@ -9624,7 +9249,12 @@ async def confirm_billing_settlement(
         )
         sub = result.scalar_one_or_none()
         if sub:
-            sub.accrued_debt = Decimal("0.00")
+            captured_amount = Decimal(str(intent.amount or 0))
+            current_debt = Decimal(str(sub.accrued_debt or 0))
+            sub.accrued_debt = max(
+                Decimal("0.00"),
+                (current_debt - captured_amount).quantize(Decimal("0.01")),
+            )
 
         await session.commit()
 
@@ -9955,14 +9585,10 @@ async def create_document(
 
     sdb = _get_sdb("documents")
     async with sdb.session() as session:
-        # A document is the start of a sale, and a sale is what accrues unpaid
-        # platform fees. Refuse once the tenant has reached its limit, the same
-        # as opening a cart or checking one out. Checked before planning so a
-        # refused document costs nothing.
-        from app.platform.fee_calculator import assert_fee_headroom
+        # Refuse before planning if the tenant has reached its subscription
+        # billing debt cap.
         from app.billing.fees import assert_billing_headroom
 
-        await assert_fee_headroom(session, UUID(tenant_id))
         await assert_billing_headroom(session, UUID(tenant_id))
 
         from app.billing.limits import (
@@ -10006,17 +9632,6 @@ async def create_document(
         await create_document_items(session, item_models)
         for write in outbox:
             session.add(write.to_model())
-
-        # Every document costs the tenant a flat rate at creation, whatever
-        # its type and whatever else happens to it later. The row lands as
-        # pending, joining the tenant's outstanding balance until settlement.
-        from app.platform.fee_calculator import book_document_fee
-
-        await book_document_fee(
-            session,
-            tenant_id=UUID(tenant_id),
-            document_id=doc_model.id,
-        )
 
         await session.commit()
 

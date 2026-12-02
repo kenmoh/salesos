@@ -62,7 +62,10 @@ async def create_cart(
         if str(e) == "fee_balance_exceeded":
             raise HTTPException(
                 status_code=402,
-                detail="Fee balance exceeded. Please clear outstanding fees before creating a new sale.",
+                detail=(
+                    "Subscription billing debt limit reached. Add funds or settle "
+                    "outstanding subscription charges before starting a new sale."
+                ),
             )
         raise
 
@@ -236,7 +239,10 @@ async def checkout_cart(cart_id: str, body: CheckoutRequest, ctx: TenantDep):
         if err == "fee_balance_exceeded":
             raise HTTPException(
                 status_code=402,
-                detail="Fee balance exceeded. Please clear outstanding fees before completing this sale.",
+                detail=(
+                    "Subscription billing debt limit reached. Add funds or settle "
+                    "outstanding subscription charges before completing this sale."
+                ),
             )
         if err.startswith("product_expired:"):
             names = err.split(":", 1)[1]

@@ -415,10 +415,8 @@ class TestConversionCarriesTheStore:
             )
 
 
-class TestFeeLimitBlocksDocumentCreation:
-    """A document is the start of a sale, and a sale is what accrues unpaid
-    platform fees. Once the tenant is at the limit, no document type may be
-    written."""
+class TestSubscriptionBillingBlocksDocumentCreation:
+    """Subscription debt at its cap blocks new billable documents."""
 
     async def test_creation_is_refused_over_the_limit(self):
         from app.common import bridge
@@ -428,12 +426,8 @@ class TestFeeLimitBlocksDocumentCreation:
         with (
             patch.object(bridge, "_get_sdb") as sdb,
             patch(
-                "app.platform.fee_calculator.get_pending_fee_balance",
-                AsyncMock(return_value=5000.0),
-            ),
-            patch(
-                "app.platform.fee_calculator.get_max_pending_balance",
-                AsyncMock(return_value=1000.0),
+                "app.billing.fees.assert_billing_headroom",
+                AsyncMock(side_effect=ValueError("fee_balance_exceeded")),
             ),
             patch(
                 "app.documents.service.plan_document_creation",
@@ -469,12 +463,8 @@ class TestFeeLimitBlocksDocumentCreation:
         with (
             patch.object(bridge, "_get_sdb") as sdb,
             patch(
-                "app.platform.fee_calculator.get_pending_fee_balance",
-                AsyncMock(return_value=1000.0),
-            ),
-            patch(
-                "app.platform.fee_calculator.get_max_pending_balance",
-                AsyncMock(return_value=1000.0),
+                "app.billing.fees.assert_billing_headroom",
+                AsyncMock(side_effect=ValueError("fee_balance_exceeded")),
             ),
         ):
             sdb.return_value.session.return_value = session
@@ -512,7 +502,7 @@ class TestFeeLimitBlocksDocumentCreation:
                 resp = await ac.post("/documents", json=_payload())
 
         assert resp.status_code == 402
-        assert "outstanding fees" in resp.json()["detail"]
+        assert "subscription billing debt limit" in resp.json()["detail"].lower()
 
 
 class TestDocumentUpdate:

@@ -139,18 +139,18 @@ async def get_pending_intents_by_tenant(
 ) -> list[PaymentIntent]:
     """Retrieve all pending payment intents for a tenant.
 
-    Settlement intents (``SF-SETTLE-%``) are deliberately excluded: they are
-    the platform-fee debt due to the platform, not till payments waiting on
-    a cashier, so they belong on the settlement screen and not in the POS
-    pending-payments counter or sheet.
+    Legacy platform-fee settlements and current subscription billing
+    settlements are not till payments waiting on a cashier, so neither should
+    appear in the POS pending-payments counter or sheet.
     """
     result = await session.execute(
         select(PaymentIntent)
         .where(
             PaymentIntent.tenant_id == tenant_id,
             PaymentIntent.status == "pending",
+            func.coalesce(PaymentIntent.gateway_reference, "").notlike("SF-SETTLE-%"),
             func.coalesce(PaymentIntent.gateway_reference, "").notlike(
-                "SF-SETTLE-%"
+                "SF-BILL-SETTLE-%"
             ),
         )
         .order_by(PaymentIntent.created_at.desc())

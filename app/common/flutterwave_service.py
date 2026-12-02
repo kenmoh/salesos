@@ -27,8 +27,6 @@ import httpx
 
 from app.core.config import settings
 
-PLATFORM_FEE_PCT = Decimal("1.5")
-
 _shared_client: httpx.AsyncClient | None = None
 
 

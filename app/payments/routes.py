@@ -637,29 +637,11 @@ async def flutterwave_webhook(request: Request, verif_hash: str = Header(default
                         )
                     ).scalar_one_or_none()
 
-        # Settlement flow: a link standing for the tenant's whole pending
-        # fee balance. The frozen ledger rows must be swept before the
-        # checkout confirmation path sees the same intent and misreads it
-        # as a cart payment.
         if resolved_intent is not None:
             try:
                 intent_meta = json.loads(resolved_intent.intent_metadata or "{}")
             except (TypeError, ValueError):
                 intent_meta = {}
-            is_settlement = intent_meta.get("type") == "settlement"
-
-            if is_settlement:
-                try:
-                    await bridge.confirm_settlement_payment(
-                        business_id=str(resolved_intent.tenant_id),
-                        intent_id=str(resolved_intent.id),
-                        gateway_data=data,
-                    )
-                    await _log_webhook_event(event, event_id, payload)
-                    return ok({"received": True, "confirmed": True, "kind": "settlement"})
-                except ValueError as e:
-                    if str(e) != "not_settlement":
-                        pass
 
             # Billing settlement flow: clear accrued billing debt.
             is_billing_settlement = intent_meta.get("type") == "billing_settlement"
@@ -836,122 +818,6 @@ async def _log_webhook_event(event: str, event_id: str, payload: dict) -> None:
         await session.commit()
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  SETTLEMENT ENDPOINTS (tenant-facing)
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-@router.post(
-    "/settlement/link",
-    dependencies=[Depends(require_permission("payments:create"))],
-)
-async def create_settlement_link(ctx: DbTenantDep):
-    """A Flutterwave link for the tenant's whole outstanding fee balance.
-
-    Pressing it again while a link is still unpaid re-issues the same link
-    instead of stacking a second one. Confirmation arrives by webhook, which
-    flips the pending ledger rows that were summed into the link.
-    """
-    from app.common.bridge import create_settlement_payment
-
-    try:
-        result = await create_settlement_payment(
-            business_id=ctx.user.business_id,
-            actor_id=ctx.user.user_id,
-        )
-    except ValueError as e:
-        code = 400 if str(e) == "nothing_pending" else 409
-        raise HTTPException(status_code=code, detail=str(e))
-    return ok(result)
-
-
-@router.post(
-    "/settlement/reconcile",
-    response_model=DataResponse[dict],
-    dependencies=[Depends(require_permission("payments:create"))],
-)
-async def reconcile_settlement_payment(ctx: TenantDep, tx_ref: str = Body(default="", embed=True)):
-    """Manually confirm a paid settlement whose webhook never got through.
-
-    Asks Flutterwave directly whether the transaction for this reference is
-    successful, and only then sweeps the pending ledger rows — the exact
-    confirmation the webhook would have carried, for events the gateway
-    swallows or our side rejects before they could act. Without a
-    reference the newest pending settlement intent for the tenant is used,
-    which is what the app holds when someone says "I've paid".
-    """
-    from uuid import UUID as _UUID
-    from sqlalchemy import select
-    from app.common.bridge import confirm_settlement_payment
-    from app.payments.models import PaymentIntent
-
-    tx_ref = (tx_ref or "").strip()
-    sdb = _get_sdb("payments")
-    async with sdb.session() as session:
-        stmt = (
-            select(PaymentIntent)
-            .where(
-                PaymentIntent.tenant_id == _UUID(ctx.user.business_id),
-                PaymentIntent.status == "pending",
-                PaymentIntent.gateway_reference.like("SF-SETTLE-%"),
-            )
-            .order_by(PaymentIntent.created_at.desc())
-            .limit(1)
-        )
-        if tx_ref:
-            stmt = stmt.where(PaymentIntent.gateway_reference == tx_ref)
-        intent = (await session.execute(stmt)).scalar_one_or_none()
-        if intent is None:
-            raise HTTPException(
-                status_code=404,
-                detail="No pending settlement found with this reference",
-            )
-        try:
-            intent_meta = json.loads(intent.intent_metadata or "{}")
-        except (TypeError, ValueError):
-            intent_meta = {}
-        if intent_meta.get("type") != "settlement":
-            raise HTTPException(
-                status_code=400,
-                detail="This reference is not a settlement payment",
-            )
-
-    try:
-        tx_data = await flutterwave_service.verify_transaction(tx_ref=tx_ref)
-    except flutterwave_service.FlutterwaveError as e:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Flutterwave has not marked this transaction successful: {e}",
-        )
-
-    charged = float(tx_data.get("amount") or 0)
-    if charged + 0.01 < float(intent.amount):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"Amount mismatch: gateway charged {charged:,.2f} but the "
-                f"link stands for {float(intent.amount):,.2f}"
-            ),
-        )
-
-    result = await confirm_settlement_payment(
-        business_id=ctx.user.business_id,
-        intent_id=str(intent.id),
-        gateway_data={
-            "source": "manual_reconcile",
-            "tx_ref": tx_ref,
-            "flw_ref": tx_data.get("flw_ref"),
-            "flw_id": tx_data.get("id"),
-            "status": tx_data.get("status"),
-        },
-    )
-    return ok({
-        "cleared": result["cleared"],
-        "amount": float(intent.amount),
-        "intent_id": str(intent.id),
-    })
-
-
 @router.post(
     "/plan-upgrade/reconcile",
     response_model=DataResponse[dict],
@@ -1013,86 +879,6 @@ async def reconcile_plan_upgrade(ctx: TenantDep, tx_ref: str = Body(default="", 
     )
     return ok({"activated": True, "intent_id": str(intent.id), **result})
 
-
-@router.get(
-    "/settlement",
-    dependencies=[Depends(require_permission("payments:read"))],
-)
-async def list_settlement(
-    ctx: DbTenantDep,
-    status: str | None = Query(None, description="Filter: pending, deducted"),
-):
-    from sqlalchemy import desc, func, select
-
-    from app.platform.models import PlatformFeeLedger
-
-    query = (
-        select(PlatformFeeLedger)
-        .where(PlatformFeeLedger.tenant_id == ctx.user.business_id)
-        .order_by(desc(PlatformFeeLedger.created_at))
-    )
-    if status:
-        query = query.where(PlatformFeeLedger.status == status)
-
-    result = await ctx.session.execute(query)
-    items = result.scalars().all()
-
-    pending_result = await ctx.session.execute(
-        select(func.coalesce(func.sum(PlatformFeeLedger.amount), 0)).where(
-            PlatformFeeLedger.tenant_id == ctx.user.business_id,
-            PlatformFeeLedger.status == "pending",
-        )
-    )
-    total_pending = float(pending_result.scalar())
-
-    deducted_result = await ctx.session.execute(
-        select(func.coalesce(func.sum(PlatformFeeLedger.amount), 0)).where(
-            PlatformFeeLedger.tenant_id == ctx.user.business_id,
-            PlatformFeeLedger.status == "deducted",
-        )
-    )
-    total_deducted = float(deducted_result.scalar())
-
-    return ok(
-        {
-            "items": [
-                {
-                    "id": str(e.id),
-                    "sale_id": str(e.sale_id),
-                    "amount": float(e.amount),
-                    "fee_type": e.fee_type,
-                    "rate": float(e.rate),
-                    "payment_method": e.payment_method,
-                    "status": e.status,
-                    "settled_at": e.settled_at.isoformat() if e.settled_at else None,
-                    "created_at": e.created_at.isoformat(),
-                }
-                for e in items
-            ],
-            "total_pending": total_pending,
-            "total_deducted": total_deducted,
-            "total": len(items),
-        }
-    )
-
-
-@router.get(
-    "/settlement/balance",
-    dependencies=[Depends(require_permission("payments:read"))],
-)
-async def settlement_balance(ctx: DbTenantDep):
-    from app.platform.fee_calculator import get_max_pending_balance, get_pending_fee_balance
-
-    pending = await get_pending_fee_balance(ctx.session, ctx.user.business_id)
-    max_pending = await get_max_pending_balance(ctx.session)
-
-    return ok(
-        {
-            "pending_balance": pending,
-            "max_pending_balance": max_pending,
-            "is_blocked": pending >= max_pending,
-        }
-    )
 
 @webhook_router.get(
     "/payment/callback",

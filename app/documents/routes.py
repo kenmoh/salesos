@@ -86,14 +86,11 @@ async def create_document_endpoint(payload: DocumentCreate, ctx: DbTenantDep):
         )
     except ValueError as exc:
         if str(exc) == "fee_balance_exceeded":
-            # The tenant's unpaid platform fees have reached the limit. Same
-            # answer as opening a cart, and it says why rather than surfacing as
-            # a server fault.
             raise HTTPException(
                 status_code=402,
                 detail=(
-                    "Fee balance exceeded. Please clear outstanding fees before "
-                    "creating a document."
+                    "Subscription billing debt limit reached. Add funds or settle "
+                    "outstanding subscription charges before creating a document."
                 ),
             )
         raise
