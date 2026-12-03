@@ -116,6 +116,16 @@ def _roles_from_payload(payload: dict) -> list[str]:
     return [role.strip() for role in str(payload.get("role", "")).split(",") if role.strip()]
 
 
+def _require_tenant_business_id(business_id: str | None) -> None:
+    try:
+        UUID(business_id or "")
+    except (AttributeError, TypeError, ValueError):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Tenant-scoped authentication required",
+        ) from None
+
+
 class TokenData:
     def __init__(self, payload: dict):
         self.user_id = payload["sub"]
@@ -225,6 +235,7 @@ async def get_tenant_context(
         headers={"WWW-Authenticate": "Bearer"},
     )
     user = await _authenticate(creds, unauth)
+    _require_tenant_business_id(user.business_id)
     request.state.user_id = user.user_id
     request.state.business_id = user.business_id
     await assert_tenant_active(user.business_id)
@@ -252,6 +263,7 @@ async def get_tenant_db_context(
         headers={"WWW-Authenticate": "Bearer"},
     )
     user = await _authenticate(creds, unauth)
+    _require_tenant_business_id(user.business_id)
     request.state.user_id = user.user_id
     request.state.business_id = user.business_id
     await assert_tenant_active(user.business_id)
