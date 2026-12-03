@@ -394,7 +394,7 @@ async def device_distribution(ctx: PlatformDep):
                 func.coalesce(User.last_device_type, "unknown").label("device_type"),
                 func.count(User.id).label("count"),
                 func.count(User.id).filter(User.status == "active").label("active"),
-            ).group_by(func.coalesce(User.last_device_type, "unknown"))
+            ).group_by("device_type")
         )
     ).all()
     browser_rows = (
@@ -423,7 +423,7 @@ async def device_distribution(ctx: PlatformDep):
             select(
                 func.coalesce(User.provider, "password").label("provider"),
                 func.count(User.id).label("count"),
-            ).group_by(func.coalesce(User.provider, "password"))
+            ).group_by("provider")
         )
     ).all()
 
