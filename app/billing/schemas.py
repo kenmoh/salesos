@@ -146,6 +146,10 @@ class SubscriptionOut(BaseModel):
     updated_at: datetime
 
 
+class PlatformSubscriptionOut(SubscriptionOut):
+    business_name: Optional[str] = None
+
+
 class PlanChangeRequest(BaseModel):
     plan_slug: str
 

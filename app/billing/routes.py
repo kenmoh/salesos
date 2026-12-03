@@ -55,6 +55,7 @@ from app.billing.schemas import (
     PlanUpdate,
     PricingVersionCreate,
     PricingVersionOut,
+    PlatformSubscriptionOut,
     SubscriptionOut,
     WalletFundLinkRequest,
     WalletFundRequest,
@@ -62,6 +63,7 @@ from app.billing.schemas import (
     WalletTransactionOut,
     BillableTransactionOut,
 )
+from app.tenancy.models import Tenant
 
 platform_billing_router = APIRouter(prefix="/billing", tags=["Platform Billing"])
 tenant_billing_router = APIRouter(tags=["Tenant Billing"])
@@ -274,14 +276,22 @@ async def platform_create_fee_tier(payload: FeeTierCreate, ctx: PlatformDep):
 
 @platform_billing_router.get(
     "/subscriptions",
-    response_model=list[SubscriptionOut],
+    response_model=list[PlatformSubscriptionOut],
     dependencies=[Depends(require_platform_permission("platform:*")), Depends(require_super_admin)],
 )
 async def platform_list_subscriptions(ctx: PlatformDep):
     result = await ctx.session.execute(
-        select(MerchantSubscription).order_by(MerchantSubscription.created_at.desc())
+        select(MerchantSubscription, Tenant.business_name)
+        .outerjoin(Tenant, Tenant.id == MerchantSubscription.tenant_id)
+        .order_by(MerchantSubscription.created_at.desc())
     )
-    return result.scalars().all()
+    return [
+        {
+            **SubscriptionOut.model_validate(subscription).model_dump(),
+            "business_name": business_name,
+        }
+        for subscription, business_name in result.all()
+    ]
 
 
 @platform_billing_router.get(
