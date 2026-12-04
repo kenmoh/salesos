@@ -20,7 +20,12 @@ celery_app.conf.update(
     result_serializer="json",
     timezone="UTC",
     enable_utc=True,
-    task_track_started=True,
+    # Nothing in this codebase reads task results (only .delay() is used, no
+    # AsyncResult/Flower), so storing them is pure overhead. Writing results
+    # also crashed the worker whenever the result backend was unreachable.
+    # Keep this off unless a feature starts depending on task state.
+    task_ignore_result=True,
+    task_track_started=False,
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,
