@@ -189,7 +189,7 @@ class ApiSettings(BaseSettings):
         if not self.database_url or "localhost" in self.database_url:
             missing.append("DATABASE_URL (must not be localhost)")
 
-        if not self.rabbitmq_url:
+        if not self.celery_broker_url:
             missing.append("RABBIT_MQ_URL")
 
         if missing:
