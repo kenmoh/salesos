@@ -1,4 +1,5 @@
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import Date, DateTime, Integer, Numeric, String
@@ -69,7 +70,7 @@ class PaymentMethodSummary(StoreFlowBase):
     date: Mapped[date] = mapped_column(Date, nullable=False)
     method: Mapped[str] = mapped_column(String(30), nullable=False)
     count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    total_amount: Mapped[float] = mapped_column(Numeric(15, 2), nullable=False, default=0)
+    total_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), nullable=False, default=0)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )

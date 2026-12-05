@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,7 +59,7 @@ async def handle_payment_succeeded(envelope: EventEnvelope, session: AsyncSessio
     _, summary = plan_upsert_payment_method_summary(
         tenant_id=tenant_id,
         payment_method=method,
-        amount=float(amount),
+        amount=Decimal(str(amount)),
     )
     await upsert_payment_method_summary(session, summary)
 

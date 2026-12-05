@@ -1,4 +1,5 @@
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from uuid import uuid4
 
 from app.reporting.models import (
@@ -131,9 +132,9 @@ def plan_upsert_payment_method_summary(
     summary_date: date | None = None,
     method: str = "unknown",
     count: int = 1,
-    total_amount: float = 0,
+    total_amount: Decimal = Decimal("0"),
     payment_method: str | None = None,
-    amount: float | None = None,
+    amount: Decimal | None = None,
 ) -> tuple[PaymentMethodSummaryResult, PaymentMethodSummary]:
     if summary_date is None:
         summary_date = datetime.now(UTC).date()
