@@ -27,10 +27,12 @@ def build_tips_for_sale(sale: Sale, items: list[SaleItem]) -> list[CashierTip]:
     earned_at = sale.created_at or datetime.now(UTC)
     tips: list[CashierTip] = []
     for item in items:
+        # Explicitly convert to Decimal to avoid Decimal + float issues
         extra = Decimal(str(item.extra or 0))
         qty = Decimal(str(item.qty or 0))
         if extra <= 0 or qty <= 0:
             continue
+        # extra * qty is Decimal * Decimal = Decimal
         amount = money(extra * qty)
         if amount <= 0:
             continue
@@ -71,7 +73,11 @@ def plan_settlement(
     if not tips:
         raise ValueError("no_tips_to_settle")
 
-    amount = money(sum((Decimal(str(t.amount)) for t in tips), Decimal("0")))
+    # Explicitly convert each tip amount to Decimal to avoid Decimal + float issues
+    total = Decimal("0")
+    for t in tips:
+        total += Decimal(str(t.amount))
+    amount = money(total)
     settlement = CashierTipSettlement(
         id=uuid4(),
         tenant_id=tips[0].tenant_id,
