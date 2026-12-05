@@ -195,6 +195,35 @@ DEFAULT_ACCOUNTS: list[dict[str, str]] = [
     },
 ]
 
+DEFAULT_CASH_FLOW_CLASSES: dict[str, str] = {
+    "1000": "excluded",
+    "1010": "excluded",
+    "1100": "operating",
+    "1200": "operating",
+    "1300": "operating",
+    "1500": "investing",
+    "2000": "operating",
+    "2100": "financing",
+    "2200": "operating",
+    "2300": "operating",
+    "2400": "operating",
+    "3000": "financing",
+    "3100": "financing",
+    "4000": "operating",
+    "4100": "operating",
+    "4200": "operating",
+    "5000": "operating",
+    "5100": "operating",
+    "5200": "operating",
+    "5300": "operating",
+    "5400": "operating",
+    "5500": "operating",
+    "5600": "operating",
+    "5700": "operating",
+    "5800": "operating",
+    "5900": "operating",
+}
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  EXPENSE CATEGORY MAPPING
@@ -279,7 +308,7 @@ async def seed_chart_of_accounts(
             code=account_def["code"],
             name=account_def["name"],
             account_type=account_def["account_type"],
-            cash_flow_class="excluded" if account_def["code"] in {"1000", "1010"} else None,
+            cash_flow_class=DEFAULT_CASH_FLOW_CLASSES[account_def["code"]],
             is_cash_equivalent=account_def["code"] in {"1000", "1010"},
         )
 

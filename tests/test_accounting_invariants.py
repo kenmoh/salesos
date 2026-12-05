@@ -286,7 +286,7 @@ class TestBalanceSheetFunction:
     intermittently for no reason.
     """
 
-    async def _compare(self):
+    async def _compare(self, store_scoped: bool = False):
         from sqlalchemy import text as sql
         from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -305,6 +305,19 @@ class TestBalanceSheetFunction:
                     ).scalar()
                     tenant_id = str(tenant)
                     await set_rls_context(session, tenant_id, tenant_id, "admin")
+                    store_id = None
+                    if store_scoped:
+                        store_id = (
+                            await session.execute(
+                                sql(
+                                    "SELECT id FROM stores "
+                                    "WHERE tenant_id = :tenant_id LIMIT 1"
+                                ),
+                                {"tenant_id": tenant_id},
+                            )
+                        ).scalar()
+                        if store_id is None:
+                            pytest.skip("no store seeded")
 
                     async def ledger(account_type: str) -> Decimal:
                         net = Decimal(
@@ -328,7 +341,9 @@ class TestBalanceSheetFunction:
                         # are credit-positive.
                         return net if account_type in ("asset", "expense") else -net
 
-                    sheet = await get_balance_sheet(session, tenant)
+                    sheet = await get_balance_sheet(
+                        session, tenant, store_id=store_id
+                    )
 
                     return sheet, {
                         "asset": await ledger("asset"),
@@ -367,6 +382,10 @@ class TestBalanceSheetFunction:
         sheet, _ = await self._compare()
         assert sheet["receivable_difference"] == 0
         assert sheet["payable_difference"] == 0
+
+    async def test_store_scoped_balance_sheet_query_executes(self):
+        sheet, _ = await self._compare(store_scoped=True)
+        assert "balance_check" in sheet
 
 
 class TestPaymentBooking:
