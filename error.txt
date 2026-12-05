@@ -1,0 +1,25 @@
+
+GET /api/v1/accounting/cash-flow:
+File "/app/app/accounting/routes.py", line 753, in cash_flow
+    result = await _acct_read(
+             ^^^^^^^^^^^^^^^^^
+    ...<7 lines>...
+    )
+    ^
+  File "/app/app/common/scope_cache.py", line 65, in scope_read
+    result = await fetch()
+             ^^^^^^^^^^^^^
+  File "/app/app/accounting/repository.py", line 1149, in get_cash_flow
+    raise ValueError(
+    ...<3 lines>...
+    )
+ValueError: Unclassified cash movement: account 1100 (bf92923f-2e0f-47aa-9e48-0e5def0702f2) has no cash flow category in journal cce58caa-51a5-4601-9ae5-9402bb3db0e3
+
+
+GET /api/v1/accounting/balance-sheet:
+sqlalchemy.exc.ProgrammingError: (sqlalchemy.dialects.postgresql.asyncpg.ProgrammingError) <class 'asyncpg.exceptions.DuplicateAliasError'>: table name "journals" specified more than once
+[SQL: SELECT coalesce(sum(journal_entries.debit), $1::INTEGER) AS total_debit, coalesce(sum(journal_entries.credit), $2::INTEGER) AS total_credit 
+FROM journal_entries JOIN journals ON journals.id = journal_entries.journal_id JOIN journals ON journals.id = journal_entries.journal_id 
+WHERE journal_entries.account_id = $3::UUID AND journal_entries.status = $4::VARCHAR AND journals.accounting_date <= $5::DATE AND journals.store_id = $6::UUID]
+[parameters: (0, 0, UUID('2aee3720-e518-4c55-9b5b-a236428dc005'), 'posted', datetime.date(2026, 12, 4), UUID('69467c84-0c02-480a-bf87-2431826cb03b'))]
+(Background on this error at: https://sqlalche.me/e/20/f405)
