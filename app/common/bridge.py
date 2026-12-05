@@ -8972,23 +8972,23 @@ async def process_split_payment(
     """Process a split payment across multiple methods for a single sale.
 
     Handles payments split across cash, card, and bank transfer methods.
-    Cash payments are recorded immediately, while card and transfer payments
-    initiate Flutterwave payment links. The split amounts must sum to the
-    sale total. When the sale is fully paid, platform fees are calculated
-    and fee ledger entries are created for cash portions.
+    All methods are recorded immediately — no gateway links are generated.
+    The split amounts must sum to the sale total. When the sale is fully paid,
+    platform fees are calculated and fee ledger entries are created for cash
+    portions.
 
     Args:
         business_id: Unique identifier of the tenant processing the payment.
         sale_id: Unique identifier of the sale to process split payments for.
         splits: Dictionary with ``cash``, ``card``, and ``transfer`` keys,
             each containing the amount for that payment method.
-        customer_email: Email address of the customer for payment links.
-        customer_name: Optional name of the customer for payment links.
+        customer_email: Email address of the customer (used for receipts).
+        customer_name: Optional name of the customer for receipts.
 
     Returns:
         A dictionary containing ``sale_id``, ``total``, ``cash`` (payment
-        details or ``None``), ``card`` (payment URL and details or ``None``),
-        ``transfer`` (payment URL and details or ``None``), ``sale_status``,
+        details or ``None``), ``card`` (payment details or ``None``),
+        ``transfer`` (payment details or ``None``), ``sale_status``,
         ``amount_paid``, and ``balance``.
 
     Raises:
@@ -9048,47 +9048,28 @@ async def process_split_payment(
             }
 
         if card_amount > 0:
-            tx_ref = f"SF-{uuid4().hex[:16].upper()}"
-            expires = datetime.now(UTC) + timedelta(minutes=30)
+            # Card is recorded immediately like cash/transfer — no Flutterwave
+            # since tenants now just record what they received.
+            from app.payments.models import Payment
+            from app.payments.repository import create_payment
 
-            subaccounts = await _build_subaccounts_for_payment(
-                session, UUID(business_id)
-            )
-
-            card_result = await flutterwave_service.create_payment_link(
-                amount=card_amount,
-                tx_ref=tx_ref,
-                customer_email=customer_email,
-                customer_name=customer_name,
-                payment_options="card",
-                title="StoreFlow Card Payment",
-                meta={"business_id": business_id, "sale_id": sale_id},
-                subaccounts=subaccounts,
-            )
-
-            qr_base64 = generate_qr_base64(card_result["link"])
-
-            intent = PaymentIntent(
-                id=uuid4(),
+            payment_id = uuid4()
+            payment = Payment(
+                id=payment_id,
                 tenant_id=UUID(business_id),
                 sale_id=UUID(sale_id),
                 method="card",
                 amount=float(card_amount),
                 currency="NGN",
-                status="pending",
-                gateway_reference=tx_ref,
-                authorization_url=card_result["link"],
-                expires_at=expires,
+                status="completed",
             )
-            await create_intent(session, intent)
+            await create_payment(session, payment)
 
+            sale.amount_paid = float(sale.amount_paid) + float(card_amount)
             result["card"] = {
                 "amount": float(card_amount),
-                "payment_url": card_result["link"],
-                "qr_code_base64": qr_base64,
-                "tx_ref": tx_ref,
-                "expires_at": expires.isoformat(),
-                "status": "pending",
+                "status": "completed",
+                "payment_id": str(payment_id),
             }
 
         if transfer_amount > 0:
