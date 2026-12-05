@@ -20,7 +20,7 @@ Double-Entry Bookkeeping Rules Applied:
     - Invoice Paid: Debit Cash (1000), Credit AR (1100)
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -58,11 +58,11 @@ async def handle_document_status_changed(
         envelope: The event envelope containing the status change payload.
         session: The async SQLAlchemy database session for persistence.
     """
-    from app.accounting.models import AccountReceivable, Journal, JournalEntry
+    from app.accounting.models import AccountReceivable, ArPayment, Journal
+    from app.accounting.rpc import post_journal, record_ar_payment
     from app.accounting.repository import (
         create_accounts_receivable,
         get_account_by_code,
-        update_ar_payment,
     )
     from app.documents.models import Document
     from sqlalchemy import select
@@ -132,7 +132,10 @@ async def handle_document_status_changed(
         # Create the AR record (tagged with the document's store, if any)
         doc_store_id = (
             await session.execute(
-                select(Document.store_id).where(Document.id == UUID(document_id))
+                select(Document.store_id).where(
+                    Document.id == UUID(document_id),
+                    Document.tenant_id == UUID(tenant_id),
+                )
             )
         ).scalar_one_or_none()
         ar = AccountReceivable(
@@ -151,80 +154,40 @@ async def handle_document_status_changed(
         )
         await create_accounts_receivable(session, ar)
 
-        # Create the journal header
-        journal_id = uuid4()
-        journal_number = f"JRN-{datetime.now(UTC).strftime('%Y%m%d')}-{str(journal_id)[:8].upper()}"
-        journal = Journal(
-            id=journal_id,
-            tenant_id=UUID(tenant_id),
-            journal_number=journal_number,
-            description=f"Invoice {doc_number} sent",
-            reference_id=UUID(document_id),
-            reference_type="invoice_sent",
-            status="posted",
-            posted_at=datetime.now(UTC),
-            accounting_date=datetime.now(UTC).date(),
-            store_id=doc_store_id,
+        description = f"Invoice {doc_number} sent"
+        await post_journal(
+            session,
+            business_id=tenant_id,
+            user_id=None,
+            description=description,
+            entries=[
+                {
+                    "account_id": str(receivable_account.id),
+                    "debit": float(total),
+                    "credit": 0,
+                    "description": f"Invoice {doc_number} - receivable",
+                },
+                {
+                    "account_id": str(revenue_account.id),
+                    "debit": 0,
+                    "credit": float(total),
+                    "description": f"Invoice {doc_number} - revenue",
+                },
+            ],
+            ref_id=document_id,
+            ref_type="invoice_sent",
+            store_id=str(doc_store_id) if doc_store_id else None,
+            accounting_date=envelope.occurred_at,
         )
 
-        # Debit entry: Accounts Receivable (customer now owes us)
-        debit_entry = JournalEntry(
-            id=uuid4(),
-            journal_id=journal_id,
-            tenant_id=UUID(tenant_id),
-            account_id=receivable_account.id,
-            account_code=receivable_account.code,
-            debit=float(total),
-            credit=0,
-            description=f"Invoice {doc_number} - receivable",
-            type="asset",
-            status="posted",
-            posted_at=datetime.now(UTC),
-            amount=float(total),
-        )
-
-        # Credit entry: Revenue (we earned revenue)
-        credit_entry = JournalEntry(
-            id=uuid4(),
-            journal_id=journal_id,
-            tenant_id=UUID(tenant_id),
-            account_id=revenue_account.id,
-            account_code=revenue_account.code,
-            debit=0,
-            credit=float(total),
-            description=f"Invoice {doc_number} - revenue",
-            type="revenue",
-            status="posted",
-            posted_at=datetime.now(UTC),
-            amount=float(total),
-        )
-
-        session.add(journal)
-        session.add(debit_entry)
-        session.add(credit_entry)
-        await session.flush()
-
-    # ─── Invoice → paid: Update AR + journal entry ──────────────────────────
+    # ─── Invoice → paid: Record an AR payment and linked journal ────────────
     elif new_status == "paid":
         if not total or not document_id:
             return
 
-        # Look up the Cash and AR accounts for this tenant
-        cash_account = await get_account_by_code(session, UUID(tenant_id), "1000")
-        receivable_account = await get_account_by_code(session, UUID(tenant_id), "1100")
-        if not cash_account or not receivable_account:
-            return
-
-        # Find the AR record for this invoice and update it
-        # We need to look it up by invoice_id
         from sqlalchemy import select
 
-        from app.accounting.models import AccountReceivable
-
-        # Redelivery guard for the paid transition: a replayed event would credit 1100
-        # a second time. The journal with reference_type 'invoice_paid' is the
-        # marker, so this holds even when the receivable was part-paid through
-        # the payments screen rather than in one go.
+        # Older invoice-paid events were journaled against the document ID.
         already_paid = await session.execute(
             select(Journal.id).where(
                 Journal.tenant_id == UUID(tenant_id),
@@ -246,66 +209,75 @@ async def handle_document_status_changed(
         if ar is None:
             return
 
-        # Apply only what is still outstanding. The invoice may already have
-        # been part-paid through the payments screen; collecting the full total
-        # again would raise inside update_ar_payment and the event would be
-        # retried forever.
-        outstanding = float(ar.balance)
-        to_apply = min(float(total), outstanding)
+        payment_key = str(envelope.event_id)
+        prior_result = await session.execute(
+            select(ArPayment).where(
+                ArPayment.tenant_id == UUID(tenant_id),
+                ArPayment.idempotency_key == payment_key,
+            )
+        )
+        prior_payment = prior_result.scalar_one_or_none()
+        replaying_this_invoice = prior_payment is not None and prior_payment.ar_id == ar.id
+
+        from decimal import Decimal
+
+        if replaying_this_invoice:
+            to_apply = Decimal(str(prior_payment.amount))
+        else:
+            outstanding = Decimal(str(ar.balance))
+            to_apply = min(Decimal(str(total)), outstanding)
         if to_apply <= 0:
             return
 
-        await update_ar_payment(session, ar.id, to_apply)
-
-        # Create the journal header
-        journal_id = uuid4()
-        journal_number = f"JRN-{datetime.now(UTC).strftime('%Y%m%d')}-{str(journal_id)[:8].upper()}"
-        journal = Journal(
-            id=journal_id,
-            tenant_id=UUID(tenant_id),
-            journal_number=journal_number,
-            description=f"Invoice {doc_number or document_id} paid",
-            reference_id=UUID(document_id),
-            reference_type="invoice_paid",
-            status="posted",
-            posted_at=datetime.now(UTC),
-            accounting_date=datetime.now(UTC).date(),
-            store_id=ar.store_id,
+        description = f"Invoice {doc_number or document_id} paid"
+        payment_date = (
+            prior_payment.payment_date
+            if replaying_this_invoice
+            else envelope.payload.get("payment_date") or envelope.occurred_at
         )
+        if isinstance(payment_date, datetime):
+            payment_date = (
+                payment_date.astimezone(UTC)
+                if payment_date.tzinfo
+                else payment_date.replace(tzinfo=UTC)
+            ).date()
+        elif not isinstance(payment_date, date):
+            payment_date = date.fromisoformat(str(payment_date)[:10])
 
-        # Debit entry: Cash (we received money)
-        debit_entry = JournalEntry(
-            id=uuid4(),
-            journal_id=journal_id,
-            tenant_id=UUID(tenant_id),
-            account_id=cash_account.id,
-            account_code=cash_account.code,
-            debit=to_apply,
-            credit=0,
-            description=f"Invoice {doc_number or document_id} paid - cash",
-            type="asset",
-            status="posted",
-            posted_at=datetime.now(UTC),
-            amount=to_apply,
+        notes = prior_payment.notes if replaying_this_invoice else description
+        store_id = (
+            prior_payment.store_id if replaying_this_invoice else ar.store_id
         )
+        if replaying_this_invoice:
+            fingerprint = prior_payment.request_fingerprint
+        else:
+            import hashlib
+            import json
 
-        # Credit entry: Accounts Receivable (customer no longer owes us)
-        credit_entry = JournalEntry(
-            id=uuid4(),
-            journal_id=journal_id,
-            tenant_id=UUID(tenant_id),
-            account_id=receivable_account.id,
-            account_code=receivable_account.code,
-            debit=0,
-            credit=to_apply,
-            description=f"Invoice {doc_number or document_id} paid - receivable",
-            type="asset",
-            status="posted",
-            posted_at=datetime.now(UTC),
-            amount=to_apply,
+            fingerprint = hashlib.sha256(
+                json.dumps(
+                    {
+                        "parent_id": str(ar.id),
+                        "amount": str(to_apply),
+                        "payment_date": payment_date.isoformat(),
+                        "notes": notes,
+                        "store_id": str(store_id) if store_id else None,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+        result = await record_ar_payment(
+            session,
+            business_id=tenant_id,
+            ar_id=str(ar.id),
+            amount=float(to_apply),
+            payment_date=payment_date.isoformat(),
+            notes=notes,
+            recorded_by=str(envelope.actor_id) if envelope.actor_id else None,
+            idempotency_key=str(envelope.event_id),
+            request_fingerprint=fingerprint,
+            store_id=str(store_id) if store_id else None,
         )
-
-        session.add(journal)
-        session.add(debit_entry)
-        session.add(credit_entry)
-        await session.flush()
+        if result.get("error"):
+            raise ValueError(f"Unable to post invoice payment: {result['error']}")

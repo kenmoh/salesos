@@ -128,10 +128,12 @@ def _make_session():
     session = AsyncMock()
     session.__aenter__.return_value = session
     session.__aexit__.return_value = None
-    session.begin.return_value.__aenter__.return_value = session
-    session.begin.return_value.__aexit__.return_value = None
-    session.begin_nested.return_value.__aenter__.return_value = session
-    session.begin_nested.return_value.__aexit__.return_value = None
+    session.add = MagicMock()
+    for method_name in ("begin", "begin_nested"):
+        transaction = MagicMock()
+        transaction.__aenter__ = AsyncMock(return_value=session)
+        transaction.__aexit__ = AsyncMock(return_value=None)
+        setattr(session, method_name, MagicMock(return_value=transaction))
     session.execute = AsyncMock(
         return_value=MagicMock(
             scalar_one_or_none=MagicMock(return_value=None),
@@ -936,6 +938,202 @@ class TestAccounting:
         assert resp.status_code == 201
         assert "data" in resp.json()
 
+    async def test_account_classification_is_returned_and_audited(self, client):
+        from app.accounting import routes as accounting
+
+        account_id = str(uuid4())
+        create_account = AsyncMock(
+            return_value={
+                "id": account_id,
+                "tenant_id": str(uuid4()),
+                "code": "4100",
+                "name": "Other Income",
+                "account_type": "revenue",
+                "status": "active",
+                "cash_flow_class": "operating",
+                "is_cash_equivalent": False,
+            }
+        )
+        audit = AsyncMock()
+        with (
+            patch.object(accounting.rpc, "create_account", new=create_account),
+            patch.object(accounting, "_log_account_action", new=audit),
+            patch.object(accounting, "scope_bump", new=AsyncMock()),
+        ):
+            response = await client.post(
+                f"{self.ROUTE}/accounts",
+                json={
+                    "code": "4100",
+                    "name": "Other Income",
+                    "account_type": "revenue",
+                    "cash_flow_class": "operating",
+                },
+            )
+
+        assert response.status_code == 201
+        assert response.json()["data"]["cash_flow_class"] == "operating"
+        assert response.json()["data"]["is_cash_equivalent"] is False
+        audit.assert_awaited_once()
+        assert audit.call_args.args[1] == "cash_flow_classification_created"
+        assert create_account.call_args.kwargs["cash_flow_class"] == "operating"
+
+    async def test_name_only_account_update_preserves_classification(self, client, app):
+        from types import SimpleNamespace
+
+        from app.accounting import repository, routes as accounting
+        from app.core.dependencies import get_tenant_context
+
+        account_id = str(uuid4())
+        tenant_id = uuid4()
+        old_account = SimpleNamespace(
+            id=UUID(account_id),
+            tenant_id=tenant_id,
+            name="Cash",
+            account_type="asset",
+            status="active",
+            cash_flow_class="excluded",
+            is_cash_equivalent=True,
+        )
+        updated_account = SimpleNamespace(
+            id=old_account.id,
+            tenant_id=old_account.tenant_id,
+            code="1000",
+            name="Main Cash",
+            account_type=old_account.account_type,
+            status=old_account.status,
+            cash_flow_class=old_account.cash_flow_class,
+            is_cash_equivalent=old_account.is_cash_equivalent,
+        )
+        generator = app.dependency_overrides[get_tenant_context]()
+        ctx = await generator.__anext__()
+        ctx.session.execute = AsyncMock(
+            return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=old_account))
+        )
+        update_account = AsyncMock(return_value=updated_account)
+        audit = AsyncMock()
+        with (
+            patch.object(repository, "update_account", new=update_account),
+            patch.object(accounting, "_log_account_action", new=audit),
+            patch.object(accounting, "scope_bump", new=AsyncMock()),
+        ):
+            response = await client.put(
+                f"{self.ROUTE}/accounts/{account_id}",
+                json={"name": "Main Cash"},
+            )
+        await generator.aclose()
+
+        assert response.status_code == 200
+        assert response.json()["data"]["cash_flow_class"] == "excluded"
+        assert response.json()["data"]["is_cash_equivalent"] is True
+        assert update_account.call_args.kwargs["cash_flow_class"] is None
+        assert update_account.call_args.kwargs["is_cash_equivalent"] is None
+        audit.assert_not_awaited()
+
+    async def test_account_classification_update_is_audited(self, client, app):
+        from types import SimpleNamespace
+
+        from app.accounting import repository, routes as accounting
+        from app.core.dependencies import get_tenant_context
+
+        account_id = str(uuid4())
+        old_account = SimpleNamespace(
+            id=UUID(account_id),
+            tenant_id=uuid4(),
+            name="Other Income",
+            code="4100",
+            account_type="revenue",
+            status="active",
+            cash_flow_class="operating",
+            is_cash_equivalent=False,
+        )
+        updated_account = SimpleNamespace(
+            id=old_account.id,
+            tenant_id=old_account.tenant_id,
+            name=old_account.name,
+            code=old_account.code,
+            account_type=old_account.account_type,
+            status=old_account.status,
+            cash_flow_class="investing",
+            is_cash_equivalent=False,
+        )
+        generator = app.dependency_overrides[get_tenant_context]()
+        ctx = await generator.__anext__()
+        ctx.session.execute = AsyncMock(
+            return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=old_account))
+        )
+        update_account = AsyncMock(return_value=updated_account)
+        audit = AsyncMock()
+        with (
+            patch.object(repository, "update_account", new=update_account),
+            patch.object(accounting, "_log_account_action", new=audit),
+            patch.object(accounting, "scope_bump", new=AsyncMock()),
+        ):
+            response = await client.put(
+                f"{self.ROUTE}/accounts/{account_id}",
+                json={"name": "Other Income", "cash_flow_class": "investing"},
+            )
+        await generator.aclose()
+
+        assert response.status_code == 200
+        audit.assert_awaited_once()
+        assert audit.call_args.args[1] == "cash_flow_classification_updated"
+        assert audit.call_args.args[2]["old"]["cash_flow_class"] == "operating"
+        assert audit.call_args.args[2]["new"]["cash_flow_class"] == "investing"
+
+    async def test_cash_flow_response_keeps_flat_fields_and_all_categories(self, client):
+        from app.accounting import routes as accounting
+
+        operating = {
+            "inflows": [
+                {
+                    "account_id": "account-id",
+                    "account_code": "4000",
+                    "account_name": "Sales",
+                    "journal_number": "JRN-1",
+                    "date": "2024-05-10",
+                    "description": "Sale",
+                    "amount": 100,
+                }
+            ],
+            "outflows": [],
+            "net": 100,
+        }
+        excluded_inflow = {
+            "account_id": "excluded-account-id",
+            "account_code": "2300",
+            "account_name": "Excluded Tax",
+            "journal_number": "JRN-EXCLUDED",
+            "date": "2024-05-10",
+            "description": "Excluded movement",
+            "amount": 5,
+        }
+        result = {
+            "period": {"from": "2024-05-01", "to": "2024-05-31"},
+            "operating": operating,
+            "investing": {"inflows": [], "outflows": [], "net": -25},
+            "financing": {"inflows": [], "outflows": [], "net": 10},
+            "excluded": {"inflows": [excluded_inflow], "outflows": [], "net": 5},
+            "inflows": operating["inflows"] + [excluded_inflow],
+            "outflows": [],
+            "total_inflows": 115,
+            "total_outflows": 25,
+            "net_cash_flow": 90,
+        }
+        with patch.object(accounting, "_acct_read", new=AsyncMock(return_value=result)):
+            response = await client.get(
+                f"{self.ROUTE}/cash-flow?from_date=2024-05-01&to_date=2024-05-31"
+            )
+
+        data = response.json()["data"]
+        assert response.status_code == 200
+        assert data["inflows"][0]["account_id"] == "JRN-1"
+        assert data["inflows"][1]["account_id"] == "JRN-EXCLUDED"
+        assert data["net_cash_flow"] == 90
+        assert data["investing"]["net"] == -25
+        assert data["financing"]["net"] == 10
+        assert data["excluded"]["net"] == 5
+        assert data["operating"]["inflows"][0]["account_code"] == "4000"
+
     async def test_create_journal(self, client):
         resp = await client.post(
             f"{self.ROUTE}/journals",
@@ -950,6 +1148,38 @@ class TestAccounting:
         )
         assert resp.status_code == 201
         assert "data" in resp.json()
+
+    async def test_manual_journal_passes_accounting_date_and_store_to_rpc(self, client):
+        from app.accounting import routes as accounting
+
+        post_journal = AsyncMock(return_value=str(uuid4()))
+        with patch.object(accounting.rpc, "post_journal", new=post_journal):
+            resp = await client.post(
+                f"{self.ROUTE}/journals",
+                json={
+                    "description": "backdated manual journal",
+                    "accounting_date": "2024-05-10",
+                    "entries": [
+                        {
+                            "account_id": "00000000-0000-0000-0000-000000000001",
+                            "account_code": "100",
+                            "debit": 100,
+                            "credit": 0,
+                        },
+                        {
+                            "account_id": "00000000-0000-0000-0000-000000000002",
+                            "account_code": "200",
+                            "debit": 0,
+                            "credit": 100,
+                        },
+                    ],
+                    "store_id": STORE_ID,
+                },
+            )
+
+        assert resp.status_code == 201
+        assert post_journal.call_args.kwargs["accounting_date"].isoformat() == "2024-05-10"
+        assert post_journal.call_args.kwargs["store_id"] == STORE_ID
 
     async def test_create_journal_refuses_all_stores(self, client):
         """A journal belongs to a store; All Stores only views."""
@@ -1011,8 +1241,8 @@ class TestRecordPayments:
         return patch.object(
             accounting.rpc, "record_ar_payment", new=AsyncMock(return_value=result)
         ), patch.object(
-            accounting,
-            "_post_payment_journal",
+            accounting.rpc,
+            "post_journal",
             new=AsyncMock(return_value=str(uuid4())),
         )
 
@@ -1039,6 +1269,7 @@ class TestRecordPayments:
         from app.accounting import routes as accounting
 
         ar_id = str(uuid4())
+        payment_id = str(uuid4())
         await self._set_payment_parent(app, UUID(ar_id))
 
         rpc_patch, journal_patch = self._payment_patch(
@@ -1049,7 +1280,8 @@ class TestRecordPayments:
                 "amount_paid": 400,
                 "balance": 600,
                 "status": "partial",
-                "payment_id": "pay-1",
+                "payment_id": payment_id,
+                "journal_id": str(uuid4()),
             }
         )
         with rpc_patch as record, journal_patch as journal:
@@ -1063,12 +1295,12 @@ class TestRecordPayments:
         body = resp.json()["data"]
         assert body["status"] == "partial"
         assert body["balance"] == 600
-        assert body["payment_id"] == "pay-1"
+        assert body["payment_id"] == payment_id
         assert body["journal_id"]
         assert record.await_args.kwargs["amount"] == 400
         assert record.await_args.kwargs["idempotency_key"] == "ar-key-1"
         assert len(record.await_args.kwargs["request_fingerprint"]) == 64
-        assert journal.await_count == 1
+        assert journal.await_count == 0
 
     async def test_payment_requires_idempotency_key(self, client):
         response = await client.post(
@@ -1081,12 +1313,14 @@ class TestRecordPayments:
         self, client, app
     ):
         ar_id = str(uuid4())
+        payment_id = str(uuid4())
+        journal_id = str(uuid4())
         await self._set_payment_parent(app, UUID(ar_id))
         rpc_patch, journal_patch = self._payment_patch(
             {
                 "id": ar_id,
-                "payment_id": "original-payment",
-                "journal_id": "original-journal",
+                "payment_id": payment_id,
+                "journal_id": journal_id,
                 "replayed": True,
             }
         )
@@ -1099,8 +1333,8 @@ class TestRecordPayments:
             )
 
         assert response.status_code == 200
-        assert response.json()["data"]["payment_id"] == "original-payment"
-        assert response.json()["data"]["journal_id"] == "original-journal"
+        assert response.json()["data"]["payment_id"] == payment_id
+        assert response.json()["data"]["journal_id"] == journal_id
         assert journal.await_count == 0
 
     async def test_ar_payment_key_reuse_with_changed_request_conflicts(
@@ -1133,7 +1367,11 @@ class TestRecordPayments:
         await self._set_payment_parent(app, UUID(ar_id))
 
         rpc_patch, journal_patch = self._payment_patch(
-            {"id": str(uuid4()), "payment_id": "p"}
+            {
+                "id": str(uuid4()),
+                "payment_id": str(uuid4()),
+                "journal_id": str(uuid4()),
+            }
         )
         with rpc_patch as record, journal_patch:
             await client.post(
@@ -1175,7 +1413,7 @@ class TestRecordPayments:
                 "record_ap_payment",
                 new=AsyncMock(return_value={"error": "Payable not found"}),
             ),
-            patch.object(accounting, "_post_payment_journal", new=AsyncMock()) as journal,
+            patch.object(accounting.rpc, "post_journal", new=AsyncMock()) as journal,
         ):
             resp = await client.post(
                 f"{self.AP}/{ap_id}/payment",

@@ -5,7 +5,8 @@ Two schema layers:
 - Request/Response schemas (without tenant_id) — used by route handlers
 """
 
-from datetime import datetime
+from datetime import date, datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -22,6 +23,8 @@ class ChartOfAccountCreateCommand(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     account_type: str = Field(..., min_length=1, max_length=30)
     parent_id: UUID | None = None
+    cash_flow_class: str | None = None
+    is_cash_equivalent: bool = False
 
 
 class ChartOfAccountResult(BaseModel):
@@ -36,6 +39,7 @@ class ChartOfAccountResult(BaseModel):
 class JournalCreateCommand(BaseModel):
     tenant_id: UUID
     description: str = Field(..., min_length=1)
+    accounting_date: date | None = None
     reference_id: UUID | None = None
     reference_type: str | None = None
     actor_id: UUID | None = None
@@ -181,10 +185,14 @@ class CreateAccountRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     account_type: str = Field(..., min_length=1, max_length=30)
     parent_id: str | None = None
+    cash_flow_class: Literal["operating", "investing", "financing", "excluded"] | None = None
+    is_cash_equivalent: bool = False
 
 
 class UpdateAccountRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
+    cash_flow_class: Literal["operating", "investing", "financing", "excluded"] | None = None
+    is_cash_equivalent: bool | None = None
 
 
 class ToggleAccountStatusRequest(BaseModel):
@@ -202,6 +210,7 @@ class JournalEntryLineRequest(BaseModel):
 class CreateJournalRequest(BaseModel):
     description: str = Field(..., min_length=1)
     entries: list[JournalEntryLineRequest]
+    accounting_date: date | None = None
     reference_id: str | None = None
     ref_type: str | None = None
     store_id: str | None = None
@@ -284,6 +293,8 @@ class AccountResponse(BaseModel):
     name: str = ""
     account_type: str = ""
     status: str = "active"
+    cash_flow_class: str | None = None
+    is_cash_equivalent: bool = False
 
 
 class JournalCreatedResponse(BaseModel):
@@ -352,9 +363,34 @@ class BalanceSheetResponse(BaseModel):
     payable_difference: float = 0
 
 
+class CashFlowLineItem(BaseModel):
+    account_id: str = ""
+    account_code: str = ""
+    account_name: str = ""
+    journal_number: str = ""
+    date: str = ""
+    description: str = ""
+    amount: float = 0
+
+
+class CashFlowCategoryResponse(BaseModel):
+    inflows: list[CashFlowLineItem] = []
+    outflows: list[CashFlowLineItem] = []
+    net: float = 0
+
+
 class CashFlowResponse(BaseModel):
+    """Category totals and legacy flat fields for all cash movements."""
+
+    period: dict[str, str] = {}
+    operating: CashFlowCategoryResponse = CashFlowCategoryResponse()
+    investing: CashFlowCategoryResponse = CashFlowCategoryResponse()
+    financing: CashFlowCategoryResponse = CashFlowCategoryResponse()
+    excluded: CashFlowCategoryResponse = CashFlowCategoryResponse()
     inflows: list[PnLLineItem] = []
     outflows: list[PnLLineItem] = []
+    total_inflows: float = 0
+    total_outflows: float = 0
     net_cash_flow: float = 0
 
 
@@ -399,7 +435,7 @@ class TaxOwedLine(BaseModel):
 class TaxRemitRequest(BaseModel):
     account_code: str = Field(..., min_length=1)
     amount: float = Field(..., gt=0)
-    payment_date: str
+    payment_date: date
     method: str = "cash"  # cash | bank
     store_id: str | None = None
     notes: str | None = None

@@ -1,6 +1,6 @@
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 from sqlalchemy import text
@@ -431,11 +431,12 @@ async def void_sale(
 
     Raises ValueError("sale_not_found") / ValueError("sale_already_voided").
     """
-    from uuid import UUID, uuid4
+    from uuid import UUID
 
     from sqlalchemy import select
 
     from app.accounting.models import Journal, JournalEntry
+    from app.accounting.rpc import post_journal
     from app.common.events.outbox import OutboxWrite
     from app.inventory.models import StockBalance, StockMovement
     from app.sales.events import sale_voided_event
@@ -512,39 +513,25 @@ async def void_sale(
         )
         original_entries = list(entries_result.scalars().all())
 
-        journal_id = uuid4()
-        journal_number = f"JRN-{now.strftime('%Y%m%d')}-{str(journal_id)[:8].upper()}"
-        session.add(
-            Journal(
-                id=journal_id,
-                tenant_id=tenant_id,
-                journal_number=journal_number,
-                description=f"Void sale {sale.sale_number}: {reason}",
-                reference_id=sale.id,
-                reference_type="sale_void",
-                status="posted",
-                posted_at=now,
-                store_id=sale.store_id,
-            )
+        await post_journal(
+            session=session,
+            business_id=business_id,
+            user_id=user_id,
+            description=f"Void sale {sale.sale_number}: {reason}",
+            entries=[
+                {
+                    "account_id": str(entry.account_id),
+                    "debit": float(entry.credit or 0),
+                    "credit": float(entry.debit or 0),
+                    "description": f"Void {sale.sale_number}: {entry.description or ''}"[:255],
+                }
+                for entry in original_entries
+            ],
+            ref_id=str(sale.id),
+            ref_type="sale_void",
+            store_id=str(sale.store_id) if sale.store_id else None,
+            accounting_date=now,
         )
-        for entry in original_entries:
-            reversed_debit = float(entry.credit or 0)
-            reversed_credit = float(entry.debit or 0)
-            session.add(
-                JournalEntry(
-                    journal_id=journal_id,
-                    tenant_id=tenant_id,
-                    account_id=entry.account_id,
-                    account_code=entry.account_code,
-                    debit=reversed_debit,
-                    credit=reversed_credit,
-                    description=f"Void {sale.sale_number}: {entry.description or ''}"[:255],
-                    type=entry.type,
-                    status="posted",
-                    posted_at=now,
-                    amount=reversed_debit + reversed_credit,
-                )
-            )
 
     # 4. Emit sales.sale_voided (reporting reverses daily sales;
     #    inventory releases any reservations)
@@ -598,11 +585,12 @@ async def return_sale(
     Raises ValueError("sale_not_found") / ValueError("sale_already_returned")
     / ValueError("sale_not_returnable").
     """
-    from uuid import UUID, uuid4
+    from uuid import UUID
 
     from sqlalchemy import select
 
     from app.accounting.models import Journal, JournalEntry
+    from app.accounting.rpc import post_journal
     from app.common.events.outbox import OutboxWrite
     from app.inventory.models import StockBalance, StockMovement
     from app.sales.events import sale_returned_event
@@ -681,39 +669,25 @@ async def return_sale(
         )
         original_entries = list(entries_result.scalars().all())
 
-        journal_id = uuid4()
-        journal_number = f"JRN-{now.strftime('%Y%m%d')}-{str(journal_id)[:8].upper()}"
-        session.add(
-            Journal(
-                id=journal_id,
-                tenant_id=tenant_id,
-                journal_number=journal_number,
-                description=f"Return sale {sale.sale_number}: {reason}",
-                reference_id=sale.id,
-                reference_type="sale_return",
-                status="posted",
-                posted_at=now,
-                store_id=sale.store_id,
-            )
+        await post_journal(
+            session=session,
+            business_id=business_id,
+            user_id=user_id,
+            description=f"Return sale {sale.sale_number}: {reason}",
+            entries=[
+                {
+                    "account_id": str(entry.account_id),
+                    "debit": float(entry.credit or 0),
+                    "credit": float(entry.debit or 0),
+                    "description": f"Return {sale.sale_number}: {entry.description or ''}"[:255],
+                }
+                for entry in original_entries
+            ],
+            ref_id=str(sale.id),
+            ref_type="sale_return",
+            store_id=str(sale.store_id) if sale.store_id else None,
+            accounting_date=now,
         )
-        for entry in original_entries:
-            reversed_debit = float(entry.credit or 0)
-            reversed_credit = float(entry.debit or 0)
-            session.add(
-                JournalEntry(
-                    journal_id=journal_id,
-                    tenant_id=tenant_id,
-                    account_id=entry.account_id,
-                    account_code=entry.account_code,
-                    debit=reversed_debit,
-                    credit=reversed_credit,
-                    description=f"Return {sale.sale_number}: {entry.description or ''}"[:255],
-                    type=entry.type,
-                    status="posted",
-                    posted_at=now,
-                    amount=reversed_debit + reversed_credit,
-                )
-            )
 
     # 4. Emit sales.sale_returned (reporting reverses daily sales, same
     #    payload shape as sale_voided)
@@ -837,23 +811,26 @@ async def post_journal(
     *,
     session: AsyncSession,
     business_id: str,
-    user_id: str,
+    user_id: str | None,
     description: str,
     entries: list,
     ref_id=None,
     ref_type=None,
+    store_id: str | None = None,
+    accounting_date: date | datetime | str | None = None,
 ) -> str:
-    return str(
-        await call_scalar(
-            session,
-            "api.fn_post_journal",
-            p_bid=business_id,
-            p_uid=user_id,
-            p_desc=description,
-            p_ref_id=ref_id,
-            p_ref_type=ref_type,
-            p_entries=json.dumps(entries, default=str),
-        )
+    from app.accounting.rpc import post_journal as post_accounting_journal
+
+    return await post_accounting_journal(
+        session=session,
+        business_id=business_id,
+        user_id=user_id,
+        description=description,
+        entries=entries,
+        ref_id=ref_id,
+        ref_type=ref_type,
+        store_id=store_id,
+        accounting_date=accounting_date,
     )
 
 

@@ -23,7 +23,7 @@ Abbreviations Used in This Module
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import Date, case, cast, desc, func, or_, select, text
+from sqlalchemy import Date, and_, case, cast, desc, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.accounting.models import (
@@ -37,6 +37,7 @@ from app.accounting.models import (
     Journal,
     JournalEntry,
 )
+from app.sales.models import Sale
 
 # from app.accounting.models import (
 #     AccountPayable,
@@ -144,7 +145,7 @@ async def update_account(
     tenant_id: UUID,
     name: str,
     cash_flow_class: str | None = None,
-    is_cash_equivalent: bool = False,
+    is_cash_equivalent: bool | None = None,
 ) -> ChartOfAccount | None:
     result = await session.execute(
         select(ChartOfAccount).where(
@@ -156,8 +157,10 @@ async def update_account(
     if not account:
         return None
     account.name = name
-    account.cash_flow_class = cash_flow_class
-    account.is_cash_equivalent = is_cash_equivalent
+    if cash_flow_class is not None:
+        account.cash_flow_class = cash_flow_class
+    if is_cash_equivalent is not None:
+        account.is_cash_equivalent = is_cash_equivalent
     await session.flush()
     return account
 
@@ -215,24 +218,6 @@ async def delete_account(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-async def create_journal(
-    session: AsyncSession,
-    journal: Journal,
-) -> Journal:
-    """Insert a new journal record.
-
-    Args:
-        session: The async SQLAlchemy database session to use.
-        journal: The Journal model instance to persist.
-
-    Returns:
-        The same Journal instance with the database-assigned ID.
-    """
-    session.add(journal)
-    await session.flush()
-    return journal
-
-
 async def get_journal_by_id(
     session: AsyncSession,
     journal_id: UUID,
@@ -285,59 +270,9 @@ async def list_journals(
     return journals, total
 
 
-async def post_journal(
-    session: AsyncSession,
-    journal_id: UUID,
-    posted_by: UUID | None,
-) -> Journal:
-    """Transition a journal from "draft" to "posted" status.
-
-    Posting a journal makes it immutable -- it can no longer be edited or deleted.
-    The journal entries are now reflected in the general ledger and financial statements.
-
-    Args:
-        session: The async SQLAlchemy database session to use.
-        journal_id: The UUID of the journal to post.
-        posted_by: The UUID of the user posting this journal.
-
-    Returns:
-        The updated Journal instance with status="posted" and posted_at set.
-
-    Raises:
-        ZeroFetch: If no journal with the given ID exists.
-    """
-    result = await session.execute(
-        select(Journal).where(Journal.id == journal_id)
-    )
-    journal = result.scalar_one()
-    journal.status = "posted"
-    journal.posted_by = posted_by
-    journal.posted_at = datetime.now(UTC)
-    await session.flush()
-    return journal
-
-
 # ═══════════════════════════════════════════════════════════════════════════════
 #  JOURNAL ENTRY REPOSITORY
 # ═══════════════════════════════════════════════════════════════════════════════
-
-
-async def create_journal_entry(
-    session: AsyncSession,
-    entry: JournalEntry,
-) -> JournalEntry:
-    """Insert a new journal entry (debit or credit line).
-
-    Args:
-        session: The async SQLAlchemy database session to use.
-        entry: The JournalEntry model instance to persist.
-
-    Returns:
-        The same JournalEntry instance with the database-assigned ID.
-    """
-    session.add(entry)
-    await session.flush()
-    return entry
 
 
 async def get_journal_entries(
@@ -875,24 +810,112 @@ async def _sum_ar_balances(
     journals.
     """
     cutoff = (as_at_date or datetime.now(UTC)).date()
+    opening_date = (
+        select(Journal.accounting_date)
+        .select_from(Journal)
+        .outerjoin(
+            Sale,
+            and_(Sale.id == Journal.reference_id, Sale.tenant_id == Journal.tenant_id),
+        )
+        .where(
+            Journal.tenant_id == AccountReceivable.tenant_id,
+            Journal.status == "posted",
+            or_(
+                and_(
+                    Journal.reference_type == "receivable",
+                    Journal.reference_id == AccountReceivable.id,
+                ),
+                and_(
+                    Journal.reference_type == "invoice_sent",
+                    Journal.reference_id == AccountReceivable.invoice_id,
+                ),
+                and_(
+                    Journal.reference_type == "sale",
+                    Sale.sale_number == AccountReceivable.invoice_number,
+                ),
+            ),
+        )
+        .order_by(
+            case(
+                (Journal.reference_type == "receivable", 0),
+                (Journal.reference_type == "invoice_sent", 1),
+                else_=2,
+            ),
+            Journal.created_at,
+            Journal.id,
+        )
+        .limit(1)
+        .correlate(AccountReceivable)
+        .scalar_subquery()
+    )
+    payments = (
+        select(func.coalesce(func.sum(ArPayment.amount), 0))
+        .where(
+            ArPayment.tenant_id == tenant_id,
+            ArPayment.ar_id == AccountReceivable.id,
+            cast(func.timezone("UTC", ArPayment.payment_date), Date) <= cutoff,
+        )
+    )
+    if store_id is not None:
+        opening_date = (
+            select(Journal.accounting_date)
+            .select_from(Journal)
+            .outerjoin(
+                Sale,
+                and_(
+                    Sale.id == Journal.reference_id,
+                    Sale.tenant_id == Journal.tenant_id,
+                ),
+            )
+            .where(
+                Journal.tenant_id == AccountReceivable.tenant_id,
+                Journal.status == "posted",
+                Journal.store_id == store_id,
+                or_(
+                    and_(
+                        Journal.reference_type == "receivable",
+                        Journal.reference_id == AccountReceivable.id,
+                    ),
+                    and_(
+                        Journal.reference_type == "invoice_sent",
+                        Journal.reference_id == AccountReceivable.invoice_id,
+                    ),
+                    and_(
+                        Journal.reference_type == "sale",
+                        Sale.sale_number == AccountReceivable.invoice_number,
+                    ),
+                ),
+            )
+            .order_by(
+                case(
+                    (Journal.reference_type == "receivable", 0),
+                    (Journal.reference_type == "invoice_sent", 1),
+                    else_=2,
+                ),
+                Journal.created_at,
+                Journal.id,
+            )
+            .limit(1)
+            .correlate(AccountReceivable)
+            .scalar_subquery()
+        )
+        payments = payments.where(ArPayment.store_id == store_id)
     stmt = select(
         func.coalesce(
             func.sum(
                 AccountReceivable.amount
                 - func.coalesce(
-                    select(func.coalesce(func.sum(ArPayment.amount), 0))
-                    .where(
-                        ArPayment.tenant_id == tenant_id,
-                        ArPayment.ar_id == AccountReceivable.id,
-                        ArPayment.payment_date <= cutoff,
-                    )
-                    .scalar_subquery(),
+                    payments.scalar_subquery(),
                     0,
                 )
             ),
             0,
         )
-    ).where(AccountReceivable.tenant_id == tenant_id)
+    ).where(
+        AccountReceivable.tenant_id == tenant_id,
+        opening_date.is_not(None),
+        opening_date <= cutoff,
+    )
     if store_id is not None:
         stmt = stmt.where(AccountReceivable.store_id == store_id)
     total = await session.execute(stmt)
@@ -907,24 +930,59 @@ async def _sum_ap_balances(
 ) -> float:
     """Total of every payable's outstanding balance. Store-scoped like AR."""
     cutoff = (as_at_date or datetime.now(UTC)).date()
+    opening_date = (
+        select(Journal.accounting_date)
+        .where(
+            Journal.tenant_id == AccountPayable.tenant_id,
+            Journal.status == "posted",
+            Journal.reference_type == "payable",
+            Journal.reference_id == AccountPayable.id,
+        )
+        .order_by(Journal.created_at, Journal.id)
+        .limit(1)
+        .correlate(AccountPayable)
+        .scalar_subquery()
+    )
+    payments = (
+        select(func.coalesce(func.sum(ApPayment.amount), 0))
+        .where(
+            ApPayment.tenant_id == tenant_id,
+            ApPayment.ap_id == AccountPayable.id,
+            cast(func.timezone("UTC", ApPayment.payment_date), Date) <= cutoff,
+        )
+    )
+    if store_id is not None:
+        opening_date = (
+            select(Journal.accounting_date)
+            .where(
+                Journal.tenant_id == AccountPayable.tenant_id,
+                Journal.status == "posted",
+                Journal.store_id == store_id,
+                Journal.reference_type == "payable",
+                Journal.reference_id == AccountPayable.id,
+            )
+            .order_by(Journal.created_at, Journal.id)
+            .limit(1)
+            .correlate(AccountPayable)
+            .scalar_subquery()
+        )
+        payments = payments.where(ApPayment.store_id == store_id)
     stmt = select(
         func.coalesce(
             func.sum(
                 AccountPayable.amount
                 - func.coalesce(
-                    select(func.coalesce(func.sum(ApPayment.amount), 0))
-                    .where(
-                        ApPayment.tenant_id == tenant_id,
-                        ApPayment.ap_id == AccountPayable.id,
-                        ApPayment.payment_date <= cutoff,
-                    )
-                    .scalar_subquery(),
+                    payments.scalar_subquery(),
                     0,
                 )
             ),
             0,
         )
-    ).where(AccountPayable.tenant_id == tenant_id)
+    ).where(
+        AccountPayable.tenant_id == tenant_id,
+        opening_date.is_not(None),
+        opening_date <= cutoff,
+    )
     if store_id is not None:
         stmt = stmt.where(AccountPayable.store_id == store_id)
     total = await session.execute(stmt)
@@ -992,9 +1050,7 @@ async def _get_account_balance(
         Journal.accounting_date <= as_at_date.date(),
     )
     if store_id is not None:
-        query = query.join(Journal, Journal.id == JournalEntry.journal_id).where(
-            Journal.store_id == store_id
-        )
+        query = query.where(Journal.store_id == store_id)
 
     result = await session.execute(query)
     row = result.one()
@@ -1025,14 +1081,11 @@ async def get_cash_flow(
     """Calculate the Cash Flow Statement for a period.
 
     The Cash Flow Statement shows how cash moved in and out of the business
-    during a specific period. It categorizes cash flows into three activities:
+    during a specific period, separating operating, investing, financing, and
+    excluded movements.
 
-    1. Operating Activities: Cash from sales, payments to suppliers, expenses
-    2. Investing Activities: Cash from asset purchases/sales (future feature)
-    3. Financing Activities: Cash from loans, owner contributions (future feature)
-
-    For now, we focus on Operating Activities since that's what small businesses
-    need most. Investing and Financing activities can be added later.
+    Each cash-equivalent movement is attributed to its noncash counterpart's
+    configured class. Cash-equivalent transfers are omitted from category totals.
 
     Args:
         session: The async SQLAlchemy database session to use.
@@ -1042,13 +1095,8 @@ async def get_cash_flow(
         store_id: When given, only journals tagged with this store are
             counted (NULL = all stores, the historical behaviour).
 
-    Returns:
-        A dictionary containing:
-            - "period": {"from": "...", "to": "..."}
-            - "operating": {"inflows": [...], "outflows": [...], "net": float}
-            - "total_inflows": float
-            - "total_outflows": float
-            - "net_cash_flow": float
+    Returns category details and legacy operating lines. Unclassified movements
+    raise a ValueError that identifies the account and journal.
     """
     if from_date is None:
         from_date = datetime.now(UTC) - timedelta(days=30)
@@ -1059,6 +1107,7 @@ async def get_cash_flow(
         await session.execute(
             select(ChartOfAccount).where(
                 ChartOfAccount.tenant_id == tenant_id,
+                ChartOfAccount.status == "active",
                 ChartOfAccount.is_cash_equivalent.is_(True),
             )
         )
@@ -1071,12 +1120,14 @@ async def get_cash_flow(
                 "to": to_date.date().isoformat(),
             },
             "operating": {"inflows": [], "outflows": [], "net": 0.0},
-            "total_inflows": 0.0,
-            "total_outflows": 0.0,
-            "net_cash_flow": 0.0,
             "investing": {"inflows": [], "outflows": [], "net": 0.0},
             "financing": {"inflows": [], "outflows": [], "net": 0.0},
             "excluded": {"inflows": [], "outflows": [], "net": 0.0},
+            "inflows": [],
+            "outflows": [],
+            "total_inflows": 0.0,
+            "total_outflows": 0.0,
+            "net_cash_flow": 0.0,
         }
 
     journal_ids = (
@@ -1088,6 +1139,7 @@ async def get_cash_flow(
                 Journal.status == "posted",
                 Journal.accounting_date >= from_date.date(),
                 Journal.accounting_date <= to_date.date(),
+                JournalEntry.tenant_id == tenant_id,
                 JournalEntry.account_id.in_(cash_ids),
                 JournalEntry.status == "posted",
                 (Journal.store_id == store_id) if store_id is not None else True,
@@ -1111,7 +1163,11 @@ async def get_cash_flow(
         ).scalar_one()
         entries = (
             await session.execute(
-                select(JournalEntry).where(JournalEntry.journal_id == journal_id)
+                select(JournalEntry).where(
+                    JournalEntry.journal_id == journal_id,
+                    JournalEntry.tenant_id == tenant_id,
+                    JournalEntry.status == "posted",
+                )
             )
         ).scalars().all()
 
@@ -1122,64 +1178,92 @@ async def get_cash_flow(
         if all(entry.account_id in cash_ids for entry in entries):
             continue
 
-        for cash_entry in cash_entries:
-            if cash_entry.debit > 0:
-                movement = float(cash_entry.debit)
+        account_ids = {entry.account_id for entry in noncash_entries}
+        counterpart_accounts = (
+            await session.execute(
+                select(ChartOfAccount).where(
+                    ChartOfAccount.tenant_id == tenant_id,
+                    ChartOfAccount.id.in_(account_ids),
+                )
+            )
+        ).scalars().all()
+        accounts_by_id = {account.id: account for account in counterpart_accounts}
+
+        for counterpart in noncash_entries:
+            counterpart_account = accounts_by_id.get(counterpart.account_id)
+            if counterpart_account is None:
+                raise ValueError(
+                    f"Unclassified cash movement: account {counterpart.account_id} "
+                    f"is missing for journal {journal.id}"
+                )
+            category = counterpart_account.cash_flow_class
+            if category is None:
+                raise ValueError(
+                    f"Unclassified cash movement: account "
+                    f"{counterpart_account.code} ({counterpart_account.id}) "
+                    f"has no cash flow category in journal {journal.id}"
+                )
+            if category not in totals:
+                raise ValueError(
+                    f"Unclassified cash movement: account "
+                    f"{counterpart_account.code} ({counterpart_account.id}) "
+                    f"has invalid cash flow category {category!r} in journal {journal.id}"
+                )
+            if counterpart.debit > 0:
+                movement = float(counterpart.debit)
+                direction = "outflows"
+            elif counterpart.credit > 0:
+                movement = float(counterpart.credit)
                 direction = "inflows"
             else:
-                movement = float(cash_entry.credit)
-                direction = "outflows"
+                continue
 
-            for counterpart in noncash_entries:
-                counterpart_account = (
-                    await session.execute(
-                        select(ChartOfAccount).where(
-                            ChartOfAccount.id == counterpart.account_id,
-                            ChartOfAccount.tenant_id == tenant_id,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if counterpart_account is None:
-                    raise ValueError(
-                        f"Unclassified cash movement: account {counterpart.account_id} "
-                        f"is missing for journal {journal.id}"
-                    )
-                category = counterpart_account.cash_flow_class
-                if category is None:
-                    raise ValueError(
-                        f"Unclassified cash movement: account "
-                        f"{counterpart_account.code} ({counterpart_account.id}) "
-                        f"has no cash flow category in journal {journal.id}"
-                    )
-                item = {
-                    "journal_number": journal.journal_number,
-                    "date": journal.accounting_date.isoformat(),
-                    "description": counterpart.description or journal.description,
-                    "amount": round(movement, 2),
-                }
-                totals[category][direction].append(item)
-                if direction == "inflows":
-                    inflows.append(item)
-                else:
-                    outflows.append(item)
+            item = {
+                "account_id": str(counterpart_account.id),
+                "account_code": counterpart_account.code,
+                "account_name": counterpart_account.name,
+                "journal_number": journal.journal_number,
+                "date": journal.accounting_date.isoformat(),
+                "description": counterpart.description or journal.description,
+                "amount": round(movement, 2),
+            }
+            totals[category][direction].append(item)
+            if direction == "inflows":
+                inflows.append(item)
+            else:
+                outflows.append(item)
 
     for category in categories:
         inflow_total = sum(item["amount"] for item in totals[category]["inflows"])
         outflow_total = sum(item["amount"] for item in totals[category]["outflows"])
         totals[category]["net"] = round(inflow_total - outflow_total, 2)
 
-    total_inflows = sum(item["amount"] for item in inflows)
-    total_outflows = sum(item["amount"] for item in outflows)
+    total_inflows = sum(
+        item["amount"]
+        for category in categories
+        for item in totals[category]["inflows"]
+    )
+    total_outflows = sum(
+        item["amount"]
+        for category in categories
+        for item in totals[category]["outflows"]
+    )
 
     return {
         "period": {
-            "from": from_date.date().isoformat() if hasattr(from_date, "date") else str(from_date),
-            "to": to_date.date().isoformat() if hasattr(to_date, "date") else str(to_date),
+            "from": from_date.date().isoformat()
+            if hasattr(from_date, "date")
+            else str(from_date),
+            "to": to_date.date().isoformat()
+            if hasattr(to_date, "date")
+            else str(to_date),
         },
         "operating": totals["operating"],
         "investing": totals["investing"],
         "financing": totals["financing"],
         "excluded": totals["excluded"],
+        "inflows": inflows,
+        "outflows": outflows,
         "total_inflows": round(total_inflows, 2),
         "total_outflows": round(total_outflows, 2),
         "net_cash_flow": round(total_inflows - total_outflows, 2),

@@ -55,6 +55,8 @@ async def create_account(
     name: str,
     account_type: str,
     parent_id: str | None = None,
+    cash_flow_class: str | None = None,
+    is_cash_equivalent: bool = False,
 ) -> dict:
     """Create a new account in the Chart of Accounts.
 
@@ -72,7 +74,27 @@ async def create_account(
         p_account_type=account_type,
         p_parent_id=UUID(parent_id) if parent_id else None,
     )
-    return _stringify(rows[0]) if rows else {}
+    if not rows:
+        return {}
+
+    result = _stringify(rows[0])
+    if is_cash_equivalent and cash_flow_class != "excluded":
+        raise ValueError("Cash equivalent accounts must use the excluded cash flow class")
+    if cash_flow_class is not None or is_cash_equivalent:
+        from app.accounting.repository import update_account
+
+        account = await update_account(
+            session,
+            account_id=UUID(result["id"]),
+            tenant_id=UUID(business_id),
+            name=name,
+            cash_flow_class=cash_flow_class,
+            is_cash_equivalent=is_cash_equivalent,
+        )
+        if account is not None:
+            result["cash_flow_class"] = account.cash_flow_class
+            result["is_cash_equivalent"] = account.is_cash_equivalent
+    return result
 
 
 async def list_accounts(session: AsyncSession, *, business_id: str) -> list[dict]:
@@ -80,11 +102,22 @@ async def list_accounts(session: AsyncSession, *, business_id: str) -> list[dict
 
     Calls Postgres fn_list_accounts which returns accounts ordered by code.
     """
-    return _stringify(await call(
+    rows = await call(
         session,
         "fn_list_accounts",
         p_tenant_id=UUID(business_id),
-    ))
+    )
+    from app.accounting.repository import list_accounts as get_accounts
+
+    metadata = {
+        str(account.id): account
+        for account in await get_accounts(session, UUID(business_id))
+    }
+    for row in rows:
+        account = metadata.get(str(row["id"]))
+        row["cash_flow_class"] = account.cash_flow_class if account else None
+        row["is_cash_equivalent"] = account.is_cash_equivalent if account else False
+    return _stringify(rows)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -96,13 +129,13 @@ async def post_journal(
     session: AsyncSession,
     *,
     business_id: str,
-    user_id: str,
+    user_id: str | None,
     description: str,
     entries: list[dict],
     ref_id: str | None = None,
     ref_type: str | None = None,
     store_id: str | None = None,
-    accounting_date: str | None = None,
+    accounting_date: date | datetime | str | None = None,
 ) -> str:
     """Create and post a journal with balanced debit/credit entries.
 
@@ -112,11 +145,27 @@ async def post_journal(
     - Creating all journal entry lines
     - Returns the journal UUID
     """
+    if isinstance(accounting_date, str):
+        try:
+            accounting_date = date.fromisoformat(accounting_date)
+        except ValueError:
+            accounting_date = datetime.fromisoformat(
+                accounting_date.replace("Z", "+00:00")
+            )
+    if isinstance(accounting_date, datetime):
+        accounting_date = (
+            accounting_date.astimezone(UTC)
+            if accounting_date.tzinfo
+            else accounting_date.replace(tzinfo=UTC)
+        ).date()
+    if accounting_date is None:
+        accounting_date = datetime.now(UTC).date()
+
     journal_id = await call_scalar(
         session,
         "fn_post_journal",
         p_tenant_id=UUID(business_id),
-        p_uid=UUID(user_id),
+        p_uid=UUID(user_id) if user_id else None,
         p_desc=description,
         p_entries=json.dumps(entries, default=str),
         p_ref_id=UUID(ref_id) if ref_id else None,

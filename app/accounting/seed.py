@@ -279,6 +279,8 @@ async def seed_chart_of_accounts(
             code=account_def["code"],
             name=account_def["name"],
             account_type=account_def["account_type"],
+            cash_flow_class="excluded" if account_def["code"] in {"1000", "1010"} else None,
+            is_cash_equivalent=account_def["code"] in {"1000", "1010"},
         )
 
         _, account_model = plan_create_account(command)

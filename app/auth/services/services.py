@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import text
@@ -311,23 +311,26 @@ async def post_journal(
     *,
     session: AsyncSession,
     business_id: str,
-    user_id: str,
+    user_id: str | None,
     description: str,
     entries: list,
     ref_id=None,
     ref_type=None,
+    store_id: str | None = None,
+    accounting_date: date | datetime | str | None = None,
 ) -> str:
-    return str(
-        await call_scalar(
-            session,
-            "api.fn_post_journal",
-            p_bid=business_id,
-            p_uid=user_id,
-            p_desc=description,
-            p_ref_id=ref_id,
-            p_ref_type=ref_type,
-            p_entries=json.dumps(entries, default=str),
-        )
+    from app.accounting.rpc import post_journal as post_accounting_journal
+
+    return await post_accounting_journal(
+        session=session,
+        business_id=business_id,
+        user_id=user_id,
+        description=description,
+        entries=entries,
+        ref_id=ref_id,
+        ref_type=ref_type,
+        store_id=store_id,
+        accounting_date=accounting_date,
     )
 
 

@@ -91,7 +91,9 @@ class TestAccountingAudits:
         assert rows[-1].action == "journal_created"
         assert json.loads(rows[-1].details)["total"] == 100.0
 
-    async def test_recording_an_ar_payment_writes_an_audit_row(self, tenant_session):
+    async def test_recording_an_ar_payment_writes_an_audit_row(
+        self, tenant_session, monkeypatch
+    ):
         app, ctx, session = tenant_session
 
         from app.accounting import routes as accounting_routes
@@ -118,16 +120,23 @@ class TestAccountingAudits:
             {"scalar_one_or_none": lambda self: None},
         )()
         session.execute = AsyncMock(side_effect=[parent_row, no_row, None])
-        accounting_routes.rpc.record_ar_payment = AsyncMock(
-            return_value={
-                "invoice_number": "INV-7",
-                "store_id": None,
-                "payment_id": str(uuid.uuid4()),
-                "replayed": False,
-            }
+        monkeypatch.setattr(
+            accounting_routes.rpc,
+            "record_ar_payment",
+            AsyncMock(
+                return_value={
+                    "invoice_number": "INV-7",
+                    "store_id": None,
+                    "payment_id": str(uuid.uuid4()),
+                    "journal_id": str(uuid.uuid4()),
+                    "replayed": False,
+                }
+            ),
         )
-        accounting_routes._post_payment_journal = AsyncMock(
-            return_value=str(uuid.uuid4())
+        monkeypatch.setattr(
+            accounting_routes.rpc,
+            "post_journal",
+            AsyncMock(return_value=str(uuid.uuid4())),
         )
 
         async with httpx.AsyncClient(

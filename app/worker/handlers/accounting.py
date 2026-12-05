@@ -19,7 +19,7 @@ Double-Entry Bookkeeping Rules Applied:
     - Payment Succeeded: Debit AR (1100), Credit Revenue (4000)
 """
 
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,11 +45,10 @@ async def handle_sale_confirmed(envelope: EventEnvelope, session: AsyncSession) 
         envelope: The event envelope containing the sale confirmation payload.
         session: The async SQLAlchemy database session for persistence.
     """
-    from datetime import UTC, datetime
-
     from sqlalchemy import select
 
     from app.accounting.models import Journal, JournalEntry
+    from app.accounting.rpc import post_journal
     from app.accounting.repository import get_account_by_code
     from app.sales.models import Sale
 
@@ -75,13 +74,16 @@ async def handle_sale_confirmed(envelope: EventEnvelope, session: AsyncSession) 
         return
 
     # Store attribution: tag the journal with the sale's store when known
-    store_row = await session.execute(
-        select(Sale.store_id).where(
+    sale_row = await session.execute(
+        select(Sale).where(
             Sale.id == UUID(sale_id),
             Sale.tenant_id == UUID(tenant_id),
         ).limit(1)
     )
-    store_id = store_row.scalar_one_or_none()
+    sale = sale_row.scalar_one_or_none()
+    if sale is None:
+        return
+    store_id = sale.store_id
 
     # Look up the Cash and Revenue accounts for this tenant
     cash_account = await get_account_by_code(session, UUID(tenant_id), "1000")
@@ -89,57 +91,31 @@ async def handle_sale_confirmed(envelope: EventEnvelope, session: AsyncSession) 
     if not cash_account or not revenue_account:
         return
 
-    # Create the journal header
-    journal_id = uuid4()
-    journal_number = f"JRN-{datetime.now(UTC).strftime('%Y%m%d')}-{str(journal_id)[:8].upper()}"
-    journal = Journal(
-        id=journal_id,
-        tenant_id=UUID(tenant_id),
-        journal_number=journal_number,
-        description=f"Sale {sale_id}",
-        reference_id=UUID(sale_id),
-        reference_type="sale",
-        status="posted",
-        posted_at=datetime.now(UTC),
-        store_id=store_id,
+    description = f"Sale {sale_id}"
+    await post_journal(
+        session,
+        business_id=tenant_id,
+        user_id=None,
+        description=description,
+        entries=[
+            {
+                "account_id": str(cash_account.id),
+                "debit": float(total),
+                "credit": 0,
+                "description": f"{description} - cash",
+            },
+            {
+                "account_id": str(revenue_account.id),
+                "debit": 0,
+                "credit": float(total),
+                "description": f"{description} - revenue",
+            },
+        ],
+        ref_id=sale_id,
+        ref_type="sale",
+        store_id=str(store_id) if store_id else None,
+        accounting_date=sale.created_at,
     )
-
-    # Debit entry: Cash (we received money)
-    debit_entry = JournalEntry(
-        id=uuid4(),
-        journal_id=journal_id,
-        tenant_id=UUID(tenant_id),
-        account_id=cash_account.id,
-        account_code=cash_account.code,
-        debit=float(total),
-        credit=0,
-        description=f"Sale {sale_id} - cash",
-        type="asset",
-        status="posted",
-        posted_at=datetime.now(UTC),
-        amount=float(total),
-    )
-
-    # Credit entry: Revenue (we earned revenue)
-    credit_entry = JournalEntry(
-        id=uuid4(),
-        journal_id=journal_id,
-        tenant_id=UUID(tenant_id),
-        account_id=revenue_account.id,
-        account_code=revenue_account.code,
-        debit=0,
-        credit=float(total),
-        description=f"Sale {sale_id} - revenue",
-        type="revenue",
-        status="posted",
-        posted_at=datetime.now(UTC),
-        amount=float(total),
-    )
-
-    session.add(journal)
-    session.add(debit_entry)
-    session.add(credit_entry)
-    await session.flush()
     await scope_bump(tenant_id, "-", (SALES, ACCOUNTING, REPORTS))
 
 
@@ -161,11 +137,10 @@ async def handle_payment_succeeded(envelope: EventEnvelope, session: AsyncSessio
         envelope: The event envelope containing the payment success payload.
         session: The async SQLAlchemy database session for persistence.
     """
-    from datetime import UTC, datetime
-
     from sqlalchemy import select
 
     from app.accounting.models import Journal, JournalEntry
+    from app.accounting.rpc import post_journal
     from app.accounting.repository import get_account_by_code
     from app.sales.models import Sale
 
@@ -174,6 +149,7 @@ async def handle_payment_succeeded(envelope: EventEnvelope, session: AsyncSessio
         str(envelope.tenant_id) if envelope.tenant_id else None
     )
     amount = envelope.payload.get("amount")
+    payment_date = envelope.payload.get("payment_date") or envelope.occurred_at
     if not payment_id or not tenant_id or not amount:
         return
 
@@ -239,21 +215,7 @@ async def handle_payment_succeeded(envelope: EventEnvelope, session: AsyncSessio
     if not receivable_account or not revenue_account:
         return
 
-    # Create the journal header
-    journal_id = uuid4()
-    journal_number = f"JRN-{datetime.now(UTC).strftime('%Y%m%d')}-{str(journal_id)[:8].upper()}"
-    journal = Journal(
-        id=journal_id,
-        tenant_id=UUID(tenant_id),
-        journal_number=journal_number,
-        description=f"Payment {payment_id}",
-        reference_id=UUID(payment_id),
-        reference_type="payment",
-        status="posted",
-        posted_at=datetime.now(UTC),
-        store_id=store_id,
-    )
-
+    description = f"Payment {payment_id}"
     # Debit entry. When settling a sale already recognised as a receivable, the
     # money has now arrived, so cash is debited and the receivable credited.
     # Otherwise there is no sale journal and this payment is the recognition:
@@ -262,74 +224,55 @@ async def handle_payment_succeeded(envelope: EventEnvelope, session: AsyncSessio
         cash_account = await get_account_by_code(session, UUID(tenant_id), "1000")
         if not cash_account:
             return
-        debit_entry = JournalEntry(
-            id=uuid4(),
-            journal_id=journal_id,
-            tenant_id=UUID(tenant_id),
-            account_id=cash_account.id,
-            account_code=cash_account.code,
-            debit=float(amount),
-            credit=0,
-            description=f"Payment {payment_id} - cash received",
-            type="asset",
-            status="posted",
-            posted_at=datetime.now(UTC),
-            amount=float(amount),
+        await post_journal(
+            session,
+            business_id=tenant_id,
+            user_id=None,
+            description=description,
+            entries=[
+                {
+                    "account_id": str(cash_account.id),
+                    "debit": float(amount),
+                    "credit": 0,
+                    "description": f"{description} - cash received",
+                },
+                {
+                    "account_id": str(receivable_account.id),
+                    "debit": 0,
+                    "credit": float(amount),
+                    "description": f"{description} - settles receivable",
+                },
+            ],
+            ref_id=payment_id,
+            ref_type="payment",
+            store_id=str(store_id) if store_id else None,
+            accounting_date=payment_date,
         )
-        credit_entry = JournalEntry(
-            id=uuid4(),
-            journal_id=journal_id,
-            tenant_id=UUID(tenant_id),
-            account_id=receivable_account.id,
-            account_code=receivable_account.code,
-            debit=0,
-            credit=float(amount),
-            description=f"Payment {payment_id} - settles receivable",
-            type="asset",
-            status="posted",
-            posted_at=datetime.now(UTC),
-            amount=float(amount),
-        )
-        session.add(journal)
-        session.add(debit_entry)
-        session.add(credit_entry)
-        await session.flush()
         await scope_bump(tenant_id, "-", (SALES, ACCOUNTING, REPORTS))
         return
 
-    debit_entry = JournalEntry(
-        id=uuid4(),
-        journal_id=journal_id,
-        tenant_id=UUID(tenant_id),
-        account_id=receivable_account.id,
-        account_code=receivable_account.code,
-        debit=float(amount),
-        credit=0,
-        description=f"Payment {payment_id} - receivable",
-        type="asset",
-        status="posted",
-        posted_at=datetime.now(UTC),
-        amount=float(amount),
+    await post_journal(
+        session,
+        business_id=tenant_id,
+        user_id=None,
+        description=description,
+        entries=[
+            {
+                "account_id": str(receivable_account.id),
+                "debit": float(amount),
+                "credit": 0,
+                "description": f"{description} - receivable",
+            },
+            {
+                "account_id": str(revenue_account.id),
+                "debit": 0,
+                "credit": float(amount),
+                "description": f"{description} - revenue",
+            },
+        ],
+        ref_id=payment_id,
+        ref_type="payment",
+        store_id=str(store_id) if store_id else None,
+        accounting_date=payment_date,
     )
-
-    # Credit entry: Revenue (we earned revenue)
-    credit_entry = JournalEntry(
-        id=uuid4(),
-        journal_id=journal_id,
-        tenant_id=UUID(tenant_id),
-        account_id=revenue_account.id,
-        account_code=revenue_account.code,
-        debit=0,
-        credit=float(amount),
-        description=f"Payment {payment_id} - revenue",
-        type="revenue",
-        status="posted",
-        posted_at=datetime.now(UTC),
-        amount=float(amount),
-    )
-
-    session.add(journal)
-    session.add(debit_entry)
-    session.add(credit_entry)
-    await session.flush()
     await scope_bump(tenant_id, "-", (SALES, ACCOUNTING, REPORTS))

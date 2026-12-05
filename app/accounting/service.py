@@ -102,6 +102,8 @@ def plan_create_account(
         account_type=command.account_type,
         parent_id=command.parent_id,
         status="active",
+        cash_flow_class=command.cash_flow_class,
+        is_cash_equivalent=command.is_cash_equivalent,
     )
     result = ChartOfAccountResult(
         id=account.id,

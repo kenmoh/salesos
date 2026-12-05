@@ -10,14 +10,14 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from app.common.events.envelope import EventEnvelope
 
 
-def _envelope(payload: dict) -> EventEnvelope:
+def _envelope(payload: dict, event_id=None) -> EventEnvelope:
     return EventEnvelope(
-        event_id=uuid4(),
+        event_id=event_id or uuid4(),
         event_type="document.status_changed",
         tenant_id=uuid4(),
         payload=payload,
@@ -59,9 +59,30 @@ async def invoices(session_factory):
                 ).scalar()
                 tenant_id = str(tenant)
                 await set_rls_context(session, tenant_id, tenant_id, "admin")
+                from app.accounting.models import ChartOfAccount
+
+                account_codes = (
+                    await session.execute(
+                        select(ChartOfAccount.code).where(
+                            ChartOfAccount.tenant_id == tenant,
+                            ChartOfAccount.code.in_(("1000", "1100", "4000")),
+                        )
+                    )
+                ).scalars().all()
+                assert {"1000", "1100", "4000"}.issubset(account_codes)
 
                 document_id = uuid4()
                 doc_number = f"INV-IDEM-{document_id.hex[:8].upper()}"
+                if any(updates.get("new_status") == "paid" for updates in payload_updates_list):
+                    payment_function = await session.execute(
+                        text("""
+                            SELECT to_regprocedure(
+                                'fn_record_ar_payment(uuid,uuid,numeric,text,text,uuid,text,text,uuid)'
+                            )
+                        """)
+                    )
+                    if payment_function.scalar_one_or_none() is None:
+                        pytest.skip("invoice paid integration requires the payment link migration")
                 await session.execute(
                     text(
                         """
@@ -81,9 +102,9 @@ async def invoices(session_factory):
 
                 from app.worker.handlers.documents import handle_document_status_changed
 
+                event_ids = {}
                 for updates in payload_updates_list:
-                    envelope = _envelope(
-                        {
+                    payload = {
                             "tenant_id": tenant_id,
                             "document_id": str(document_id),
                             "doc_number": doc_number,
@@ -93,9 +114,10 @@ async def invoices(session_factory):
                             "total": "100000",
                             "customer_name": "Idempotency Co",
                             "customer_id": str(uuid4()),
-                        }
-                        | updates
-                    )
+                        } | updates
+                    event_key = (payload["new_status"], payload.get("total"))
+                    event_ids.setdefault(event_key, uuid4())
+                    envelope = _envelope(payload, event_ids[event_key])
                     await handle_document_status_changed(envelope, session)
 
                 result = await session.execute(
@@ -105,9 +127,10 @@ async def invoices(session_factory):
                           (SELECT COUNT(*) FROM journals
                             WHERE reference_id = :doc
                               AND reference_type = 'invoice_sent') AS sent_journals,
-                          (SELECT COUNT(*) FROM journals
-                            WHERE reference_id = :doc
-                              AND reference_type = 'invoice_paid') AS paid_journals,
+                          (SELECT COUNT(*) FROM ar_payments p
+                            JOIN accounts_receivable ar ON ar.id = p.ar_id
+                              AND ar.tenant_id = p.tenant_id
+                            WHERE ar.invoice_id = :doc) AS paid_journals,
                           (SELECT COALESCE(SUM(debit), 0) FROM journal_entries e
                             JOIN chart_of_accounts a ON a.id = e.account_id
                             JOIN journals j ON j.id = e.journal_id
@@ -120,12 +143,12 @@ async def invoices(session_factory):
                             WHERE e.account_code = '4000'
                               AND j.reference_type = 'invoice_sent'
                               AND j.reference_id = :doc) AS revenue_credits,
-                          (SELECT COALESCE(SUM(credit), 0) FROM journal_entries e
-                            JOIN chart_of_accounts a ON a.id = e.account_id
-                            JOIN journals j ON j.id = e.journal_id
-                            WHERE e.account_code = '1100'
-                              AND j.reference_type = 'invoice_paid'
-                              AND j.reference_id = :doc) AS ar_credits
+                          (SELECT COALESCE(SUM(e.credit), 0) FROM journal_entries e
+                            JOIN ar_payments p ON p.journal_id = e.journal_id
+                              AND p.tenant_id = e.tenant_id
+                            JOIN accounts_receivable ar ON ar.id = p.ar_id
+                              AND ar.tenant_id = p.tenant_id
+                            WHERE e.account_code = '1100' AND ar.invoice_id = :doc) AS ar_credits
                         """
                     ),
                     {"doc": document_id},

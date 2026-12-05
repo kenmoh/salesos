@@ -33,6 +33,7 @@ from app.core.config import settings
 from app.common.db.engine import ServiceDatabase, create_database
 from app.common.settings import get_common_settings
 from app.common.utils import generate_random_timestamp_string
+from app.documents.schemas import DocumentItemLine
 from app.identity.constants import BUILTIN_ROLE_NAMES, OWNER_RANK, OWNER_ROLE_NAME
 from app.taxes.resolve import product_tax_map, taxes_for_ids
 
@@ -1132,6 +1133,7 @@ async def _post_sale_journal(
     payment_method: str = "cash",
     store_id: str | None = None,
     settled: bool = False,
+    sale_date: datetime | date | None = None,
 ) -> None:
     """Plan, resolve and post the journal for a sale.
 
@@ -1139,11 +1141,7 @@ async def _post_sale_journal(
     that eventually arrives settles it. Shared by checkout and by the converted
     and other unpaid sale paths so both produce the same entry.
     """
-    from app.accounting.repository import (
-        create_journal as repo_create_journal,
-        create_journal_entry as repo_create_entry,
-        post_journal as repo_post_journal,
-    )
+    from app.accounting import rpc
     from app.accounting.service import plan_sale_journal
 
     tenant_uid = UUID(tenant_id)
@@ -1160,6 +1158,7 @@ async def _post_sale_journal(
         payment_method=payment_method,
         store_id=UUID(store_id) if store_id else None,
         settled=settled,
+        sale_date=sale_date,
     )
 
     sdb = _get_sdb("accounting")
@@ -1192,12 +1191,6 @@ async def _post_sale_journal(
                 acct = code_to_account.get("1000")
                 if acct:
                     entry.account_code = "1000"
-            if acct is None and entry.account_code == "1100":
-                # No receivable account in this tenant's chart: fall back to
-                # cash so the entry still balances against real accounts.
-                acct = code_to_account.get("1000")
-                if acct:
-                    entry.account_code = "1000"
             if acct is None:
                 # plan_sale_journal leaves a placeholder id for the bridge to
                 # resolve. Posting one of those would write an entry against a
@@ -1210,13 +1203,24 @@ async def _post_sale_journal(
                 )
             entry.account_id = acct.id
 
-        await repo_create_journal(session, journal)
-        for entry in entries:
-            entry.status = "posted"
-            entry.posted_at = datetime.now(UTC)
-            await repo_create_entry(session, entry)
-        await repo_post_journal(
-            session, journal.id, UUID(cashier_id) if cashier_id else None
+        await rpc.post_journal(
+            session=session,
+            business_id=tenant_id,
+            user_id=cashier_id,
+            description=journal.description,
+            entries=[
+                {
+                    "account_id": str(entry.account_id),
+                    "debit": float(entry.debit or 0),
+                    "credit": float(entry.credit or 0),
+                    "description": entry.description,
+                }
+                for entry in entries
+            ],
+            ref_id=str(journal.reference_id) if journal.reference_id else None,
+            ref_type=journal.reference_type,
+            store_id=str(journal.store_id) if journal.store_id else None,
+            accounting_date=journal.accounting_date,
         )
 
         if not settled and any(e.account_code == "1100" for e in entries):
@@ -1372,6 +1376,7 @@ async def create_sale_via_service(
         cashier_id=cashier_id,
         store_id=store_id,
         settled=False,
+        sale_date=sale_model.created_at,
     )
     await scope_bump(tenant_id, "-", (SALES, ACCOUNTING, REPORTS))
 
@@ -1619,9 +1624,8 @@ async def record_ar_payment(
     from app.accounting.repository import (
         get_accounts_receivable_by_id,
         update_ar_payment,
-        create_journal,
-        create_journal_entry,
     )
+    from app.accounting.rpc import post_journal
 
     sdb = _get_sdb("accounting")
     async with sdb.session() as session:
@@ -1636,7 +1640,6 @@ async def record_ar_payment(
         # Create journal entry: Debit Cash, Credit AR
         from app.accounting.service import plan_record_ar_payment
         from app.accounting.schemas import PaymentRecordCommand
-        from uuid import uuid4
 
         command = PaymentRecordCommand(
             tenant_id=UUID(tenant_id),
@@ -1654,26 +1657,34 @@ async def record_ar_payment(
         cash_account = await get_account_by_code(session, UUID(tenant_id), "1000")
         ar_account = await get_account_by_code(session, UUID(tenant_id), "1100")
 
-        if cash_account and ar_account:
-            # Update entries with correct account IDs
-            for entry in entries:
-                if entry.account_code == "1000":
-                    entry.account_id = cash_account.id
-                elif entry.account_code == "1100":
-                    entry.account_id = ar_account.id
+        if not cash_account or not ar_account:
+            raise ValueError("Cash and receivables accounts are required to post payment")
 
-            # Create journal and entries
-            await create_journal(session, journal)
-            for entry in entries:
-                entry.status = "posted"
-                entry.posted_at = journal.posted_at
-                await create_journal_entry(session, entry)
+        for entry in entries:
+            if entry.account_code == "1000":
+                entry.account_id = cash_account.id
+            elif entry.account_code == "1100":
+                entry.account_id = ar_account.id
 
-            # Post the journal
-            from app.accounting.repository import post_journal as repo_post_journal
-
-            await repo_post_journal(session, journal.id, None)
-            updated_ar.journal_id = journal.id
+        await post_journal(
+            session,
+            business_id=tenant_id,
+            user_id=None,
+            description=journal.description,
+            entries=[
+                {
+                    "account_id": str(entry.account_id),
+                    "debit": float(entry.debit or 0),
+                    "credit": float(entry.credit or 0),
+                    "description": entry.description,
+                }
+                for entry in entries
+            ],
+            ref_id=str(journal.reference_id) if journal.reference_id else None,
+            ref_type=journal.reference_type,
+            store_id=str(ar.store_id) if ar.store_id else None,
+            accounting_date=journal.accounting_date,
+        )
 
         await session.commit()
 
@@ -1794,9 +1805,8 @@ async def record_ap_payment(
     from app.accounting.repository import (
         get_accounts_payable_by_id,
         update_ap_payment,
-        create_journal,
-        create_journal_entry,
     )
+    from app.accounting.rpc import post_journal
 
     sdb = _get_sdb("accounting")
     async with sdb.session() as session:
@@ -1828,26 +1838,34 @@ async def record_ap_payment(
         cash_account = await get_account_by_code(session, UUID(tenant_id), "1000")
         ap_account = await get_account_by_code(session, UUID(tenant_id), "2000")
 
-        if cash_account and ap_account:
-            # Update entries with correct account IDs
-            for entry in entries:
-                if entry.account_code == "1000":
-                    entry.account_id = cash_account.id
-                elif entry.account_code == "2000":
-                    entry.account_id = ap_account.id
+        if not cash_account or not ap_account:
+            raise ValueError("Cash and payables accounts are required to post payment")
 
-            # Create journal and entries
-            await create_journal(session, journal)
-            for entry in entries:
-                entry.status = "posted"
-                entry.posted_at = journal.posted_at
-                await create_journal_entry(session, entry)
+        for entry in entries:
+            if entry.account_code == "1000":
+                entry.account_id = cash_account.id
+            elif entry.account_code == "2000":
+                entry.account_id = ap_account.id
 
-            # Post the journal
-            from app.accounting.repository import post_journal as repo_post_journal
-
-            await repo_post_journal(session, journal.id, None)
-            updated_ap.journal_id = journal.id
+        await post_journal(
+            session,
+            business_id=tenant_id,
+            user_id=None,
+            description=journal.description,
+            entries=[
+                {
+                    "account_id": str(entry.account_id),
+                    "debit": float(entry.debit or 0),
+                    "credit": float(entry.credit or 0),
+                    "description": entry.description,
+                }
+                for entry in entries
+            ],
+            ref_id=str(journal.reference_id) if journal.reference_id else None,
+            ref_type=journal.reference_type,
+            store_id=str(ap.store_id) if ap.store_id else None,
+            accounting_date=journal.accounting_date,
+        )
 
         await session.commit()
 
@@ -1950,10 +1968,9 @@ async def create_expense(
     from app.accounting.service import plan_create_expense
     from app.accounting.repository import (
         create_expense as repo_create_expense,
-        create_journal,
-        create_journal_entry,
         get_account_by_code,
     )
+    from app.accounting.rpc import post_journal
 
     # Auto-determine account code from category
     account_code = EXPENSE_CATEGORY_ACCOUNT_MAP.get(category)
@@ -1992,31 +2009,38 @@ async def create_expense(
 
         # Resolve the cash account ID
         cash_account = await get_account_by_code(session, UUID(tenant_id), "1000")
-        if cash_account:
-            # Update the cash entry with correct account ID
-            for entry in entries:
-                if entry.account_code == "1000":
-                    entry.account_id = cash_account.id
+        if not cash_account:
+            raise ValueError("Cash account is required to post an expense")
 
-            # Update the expense entry with correct account code
-            for entry in entries:
-                if entry.account_code == "":
-                    entry.account_code = expense_account.code
-
-        # Create journal and entries
-        await create_journal(session, journal)
         for entry in entries:
-            entry.status = "posted"
-            entry.posted_at = journal.posted_at
-            await create_journal_entry(session, entry)
+            if entry.account_code == "1000":
+                entry.account_id = cash_account.id
+            elif not entry.account_code:
+                entry.account_code = expense_account.code
+                entry.account_id = expense_account.id
 
-        # Post the journal
-        from app.accounting.repository import post_journal as repo_post_journal
-
-        await repo_post_journal(session, journal.id, UUID(created_by))
+        journal_id = await post_journal(
+            session,
+            business_id=tenant_id,
+            user_id=created_by,
+            description=journal.description,
+            entries=[
+                {
+                    "account_id": str(entry.account_id),
+                    "debit": float(entry.debit or 0),
+                    "credit": float(entry.credit or 0),
+                    "description": entry.description,
+                }
+                for entry in entries
+            ],
+            ref_id=str(journal.reference_id) if journal.reference_id else None,
+            ref_type=journal.reference_type,
+            store_id=str(journal.store_id) if journal.store_id else None,
+            accounting_date=journal.accounting_date,
+        )
 
         # Create the expense
-        expense_model.journal_id = journal.id
+        expense_model.journal_id = UUID(journal_id)
         await repo_create_expense(session, expense_model)
 
         await session.commit()
@@ -7451,11 +7475,7 @@ async def checkout_cart(
 
             # Auto-journal: create accounting entries for the sale
             from app.accounting.service import plan_sale_journal
-            from app.accounting.repository import (
-                create_journal,
-                create_journal_entry,
-            )
-            from app.accounting.repository import post_journal as repo_post_journal
+            from app.accounting.rpc import post_journal
 
             journal_items = [
                 {
@@ -7481,6 +7501,7 @@ async def checkout_cart(
                 cashier_id=UUID(actor_id) if actor_id else None,
                 payment_method=payment_method,
                 store_id=sale_model.store_id,
+                sale_date=sale_model.created_at,
             )
 
             # Resolve account IDs from Chart of Accounts (single batched query)
@@ -7517,12 +7538,25 @@ async def checkout_cart(
                     )
                 entry.account_id = acct.id
 
-            await create_journal(cart_session, journal)
-            for entry in journal_entries:
-                entry.status = "posted"
-                entry.posted_at = datetime.now(UTC)
-                await create_journal_entry(cart_session, entry)
-            await repo_post_journal(cart_session, journal.id, UUID(actor_id) if actor_id else None)
+            await post_journal(
+                cart_session,
+                business_id=tenant_id,
+                user_id=actor_id,
+                description=journal.description,
+                entries=[
+                    {
+                        "account_id": str(entry.account_id),
+                        "debit": float(entry.debit or 0),
+                        "credit": float(entry.credit or 0),
+                        "description": entry.description,
+                    }
+                    for entry in journal_entries
+                ],
+                ref_id=str(journal.reference_id) if journal.reference_id else None,
+                ref_type=journal.reference_type,
+                store_id=str(journal.store_id) if journal.store_id else None,
+                accounting_date=journal.accounting_date,
+            )
 
             # Bulk-insert cart items + checkout (same transaction)
             if cart_items:
@@ -7668,12 +7702,8 @@ async def checkout_cart(
 
     # Auto-journal: create accounting entries for the sale
     from app.accounting.service import plan_sale_journal
-    from app.accounting.repository import (
-        create_journal,
-        create_journal_entry,
-        get_account_by_code,
-    )
-    from app.accounting.repository import post_journal as repo_post_journal
+    from app.accounting.repository import get_account_by_code
+    from app.accounting.rpc import post_journal
 
     sdb_acct = _get_sdb("accounting")
     async with sdb_acct.session() as acct_session:
@@ -7698,6 +7728,7 @@ async def checkout_cart(
             cashier_id=UUID(actor_id) if actor_id else None,
             payment_method=payment_method,
             store_id=sale_model.store_id,
+            sale_date=sale_model.created_at,
         )
 
         resolved_accounts: dict[str, UUID] = {}
@@ -7721,12 +7752,25 @@ async def checkout_cart(
                 )
             entry.account_id = acct_id
 
-        await create_journal(acct_session, journal)
-        for entry in journal_entries:
-            entry.status = "posted"
-            entry.posted_at = datetime.now(UTC)
-            await create_journal_entry(acct_session, entry)
-        await repo_post_journal(acct_session, journal.id, UUID(actor_id) if actor_id else None)
+        await post_journal(
+            acct_session,
+            business_id=tenant_id,
+            user_id=actor_id,
+            description=journal.description,
+            entries=[
+                {
+                    "account_id": str(entry.account_id),
+                    "debit": float(entry.debit or 0),
+                    "credit": float(entry.credit or 0),
+                    "description": entry.description,
+                }
+                for entry in journal_entries
+            ],
+            ref_id=str(journal.reference_id) if journal.reference_id else None,
+            ref_type=journal.reference_type,
+            store_id=str(journal.store_id) if journal.store_id else None,
+            accounting_date=journal.accounting_date,
+        )
         await acct_session.commit()
 
     async with sdb_cart.session() as cart_session:
@@ -7793,6 +7837,7 @@ async def _settle_sale_receivable(
     amount: Decimal,
     method: str,
     recorded_by: str | None = None,
+    payment_date: datetime | date | None = None,
 ) -> None:
     """Credit 1100 and update the AR row created when the sale was booked unpaid.
 
@@ -7869,6 +7914,7 @@ async def _settle_sale_receivable(
         ref_id=str(sale.id),
         ref_type="sale_payment",
         store_id=str(sale.store_id) if getattr(sale, "store_id", None) else None,
+        accounting_date=payment_date or datetime.now(UTC),
     )
 
     ar.amount_paid = float(ar.amount_paid) + float(settle_amount)
@@ -8006,6 +8052,7 @@ async def record_payment(
                 amount=Decimal(str(amount)),
                 method=method,
                 recorded_by=recorded_by,
+                payment_date=payment.created_at,
             )
 
         await session.commit()
@@ -8064,6 +8111,7 @@ async def record_split_payment(
         total_batch = sum(Decimal(str(p["amount"])) for p in payments)
 
         results = []
+        payment_dates = []
         for p in payments:
             payment_id = uuid4()
             payment = Payment(
@@ -8078,6 +8126,7 @@ async def record_split_payment(
                 gateway_reference=p.get("reference"),
             )
             await create_payment(session, payment)
+            payment_dates.append(payment.created_at)
             results.append(
                 {
                     "payment_id": str(payment_id),
@@ -8128,6 +8177,7 @@ async def record_split_payment(
                 amount=total_batch,
                 method=payments[0].get("method", "cash") if payments else "cash",
                 recorded_by=recorded_by,
+                payment_date=max(payment_dates) if payment_dates else datetime.now(UTC),
             )
 
         await session.commit()
@@ -8820,6 +8870,7 @@ async def _reclassify_split_cash_leg(
     when the sale never posted a journal or the shift rounds to zero.
     """
     from app.accounting.models import ChartOfAccount, Journal, JournalEntry
+    from app.accounting.rpc import post_journal
 
     tenant_id = UUID(business_id)
 
@@ -8883,52 +8934,31 @@ async def _reclassify_split_cash_leg(
     else:
         debit_acct, credit_acct = bank_acct, cash_acct
 
-    now = datetime.now(UTC)
-    journal_id = uuid4()
-    session.add(
-        Journal(
-            id=journal_id,
-            tenant_id=tenant_id,
-            journal_number=f"JRN-{now.strftime('%Y%m%d')}-{str(journal_id)[:8].upper()}",
-            description=f"Split reclassification sale {sale_id}",
-            reference_id=UUID(sale_id),
-            reference_type="split_adjustment",
-            status="posted",
-            posted_at=now,
-            store_id=sale_journal.store_id,
-        )
+    description = f"Split cash reclassification: {sale_id}"
+    await post_journal(
+        session,
+        business_id=business_id,
+        user_id=None,
+        description=description,
+        entries=[
+            {
+                "account_id": str(debit_acct.id),
+                "debit": float(amount),
+                "credit": 0,
+                "description": description,
+            },
+            {
+                "account_id": str(credit_acct.id),
+                "debit": 0,
+                "credit": float(amount),
+                "description": description,
+            },
+        ],
+        ref_id=sale_id,
+        ref_type="split_adjustment",
+        store_id=str(sale_journal.store_id) if sale_journal.store_id else None,
+        accounting_date=sale_journal.accounting_date,
     )
-    session.add(
-        JournalEntry(
-            journal_id=journal_id,
-            tenant_id=tenant_id,
-            account_id=debit_acct.id,
-            account_code=debit_acct.code,
-            debit=amount,
-            credit=0,
-            description=f"Split cash reclassification: {sale_id}",
-            type="asset",
-            status="posted",
-            posted_at=now,
-            amount=amount,
-        )
-    )
-    session.add(
-        JournalEntry(
-            journal_id=journal_id,
-            tenant_id=tenant_id,
-            account_id=credit_acct.id,
-            account_code=credit_acct.code,
-            debit=0,
-            credit=amount,
-            description=f"Split cash reclassification: {sale_id}",
-            type="asset",
-            status="posted",
-            posted_at=now,
-            amount=amount,
-        )
-    )
-    await session.flush()
 
 
 async def process_split_payment(

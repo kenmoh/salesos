@@ -13,7 +13,7 @@ This module defines the FastAPI routes for all accounting operations including:
 import hashlib
 import json
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
@@ -130,12 +130,6 @@ async def _record_payment_idempotently(
     store_id: UUID | None,
     idempotency_key: str,
     request_fingerprint: str,
-    payment_date: date,
-    amount: float,
-    debit_code: str,
-    credit_code: str,
-    description: str,
-    ref_type: str,
     record_payment: Callable[[], Awaitable[dict]],
 ) -> dict:
     tenant_id = UUID(ctx.user.business_id)
@@ -145,43 +139,11 @@ async def _record_payment_idempotently(
             if error := result.get("error"):
                 _raise_payment_error(error)
 
-            if result.get("replayed"):
-                if not result.get("journal_id"):
-                    raise HTTPException(
-                        status_code=500,
-                        detail="The original payment has no linked journal",
-                    )
-            else:
-                payment_id = result.get("payment_id")
-                if not payment_id:
-                    raise HTTPException(
-                        status_code=500,
-                        detail="The payment record was not returned",
-                    )
-                journal_id = await _post_payment_journal(
-                    ctx,
-                    amount=amount,
-                    debit_code=debit_code,
-                    credit_code=credit_code,
-                    description=description,
-                    ref_id=payment_id,
-                    ref_type=ref_type,
-                    store_id=str(store_id) if store_id else None,
-                    accounting_date=payment_date.isoformat(),
+            if not result.get("payment_id") or not result.get("journal_id"):
+                raise HTTPException(
+                    status_code=500,
+                    detail="Payment posting did not return its payment and journal links",
                 )
-                update_result = await ctx.session.execute(
-                    update(payment_model)
-                    .where(
-                        payment_model.id == UUID(payment_id),
-                        payment_model.tenant_id == tenant_id,
-                    )
-                    .values(journal_id=UUID(journal_id))
-                )
-                if getattr(update_result, "rowcount", 1) == 0:
-                    raise RuntimeError(
-                        f"Payment {payment_id} was created without a journal link"
-                    )
-                result["journal_id"] = journal_id
     except IntegrityError:
         existing_result = await ctx.session.execute(
             select(payment_model).where(
@@ -376,67 +338,6 @@ async def _record_store_correction(
     )
 
 
-async def _post_payment_journal(
-    ctx,
-    *,
-    amount: float,
-    debit_code: str,
-    credit_code: str,
-    description: str,
-    ref_id: str,
-    ref_type: str,
-    store_id: str | None = None,
-    accounting_date: str,
-) -> str:
-    """Post the cash leg of an AR/AP payment (Dr cash / Cr receivable, etc.).
-
-    ``fn_record_ar_payment``/``fn_record_ap_payment`` only update balances;
-    without this journal the cash movement never reaches the ledger and the
-    dashboard's cash figure drifts. Runs in the request's transaction, so a
-    failure rolls back the balance update too.
-    """
-    from uuid import UUID
-
-    tenant_id = UUID(ctx.user.business_id)
-    debit_acct = await get_account_by_code(ctx.session, tenant_id, debit_code)
-    credit_acct = await get_account_by_code(ctx.session, tenant_id, credit_code)
-    if not debit_acct or not credit_acct:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Chart of accounts missing account {debit_code} or {credit_code}",
-        )
-
-    entries = [
-        {
-            "account_id": str(debit_acct.id),
-            "account_code": debit_acct.code,
-            "debit": amount,
-            "credit": 0,
-            "description": description,
-            "type": _determine_entry_type(debit_acct.code),
-        },
-        {
-            "account_id": str(credit_acct.id),
-            "account_code": credit_acct.code,
-            "debit": 0,
-            "credit": amount,
-            "description": description,
-            "type": _determine_entry_type(credit_acct.code),
-        },
-    ]
-    return await rpc.post_journal(
-        session=ctx.session,
-        business_id=ctx.user.business_id,
-        user_id=ctx.user.user_id,
-        description=description,
-        entries=entries,
-        ref_id=ref_id,
-        ref_type=ref_type,
-        store_id=store_id,
-        accounting_date=accounting_date,
-    )
-
-
 # ═══════════════════════════════════════════════════════════════════════════════
 #  CHART OF ACCOUNTS (COA) ENDPOINTS
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -466,7 +367,14 @@ async def list_accounts(ctx: DbTenantDep):
     response_model=DataResponse[AccountResponse],
     dependencies=[Depends(require_permission("accounting:write"))],
 )
-async def create_account(payload: CreateAccountRequest, ctx: DbTenantDep):
+async def create_account(
+    payload: CreateAccountRequest, ctx: DbTenantDep, request: Request
+):
+    if payload.is_cash_equivalent and payload.cash_flow_class != "excluded":
+        raise HTTPException(
+            status_code=422,
+            detail="Cash equivalent accounts must use the excluded cash flow class",
+        )
     result = await rpc.create_account(
         session=ctx.session,
         business_id=ctx.user.business_id,
@@ -474,7 +382,20 @@ async def create_account(payload: CreateAccountRequest, ctx: DbTenantDep):
         name=payload.name,
         account_type=payload.account_type,
         parent_id=payload.parent_id,
+        cash_flow_class=payload.cash_flow_class,
+        is_cash_equivalent=payload.is_cash_equivalent,
     )
+    if payload.cash_flow_class is not None or payload.is_cash_equivalent:
+        await _log_account_action(
+            ctx,
+            "cash_flow_classification_created",
+            {
+                "account_id": result.get("id"),
+                "cash_flow_class": payload.cash_flow_class,
+                "is_cash_equivalent": payload.is_cash_equivalent,
+            },
+            request,
+        )
     await scope_bump(ctx.user.business_id, TENANT_SCOPE, (ACCOUNTING,))
     return ok(result)
 
@@ -484,19 +405,75 @@ async def create_account(payload: CreateAccountRequest, ctx: DbTenantDep):
     response_model=DataResponse[AccountResponse],
     dependencies=[Depends(require_permission("accounting:write"))],
 )
-async def update_account(account_id: str, payload: UpdateAccountRequest, ctx: DbTenantDep):
+async def update_account(
+    account_id: str, payload: UpdateAccountRequest, ctx: DbTenantDep, request: Request
+):
+    from .models import ChartOfAccount
     from .repository import update_account as repo_update
     from uuid import UUID
+
+    tenant_id = UUID(ctx.user.business_id)
+    old_result = await ctx.session.execute(
+        select(ChartOfAccount).where(
+            ChartOfAccount.id == UUID(account_id),
+            ChartOfAccount.tenant_id == tenant_id,
+        )
+    )
+    old_account = old_result.scalar_one_or_none()
+    if old_account is None:
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(status_code=404, content={"detail": "Account not found"})
+
+    old_cash_flow_class = old_account.cash_flow_class
+    old_is_cash_equivalent = old_account.is_cash_equivalent
+    new_cash_flow_class = (
+        payload.cash_flow_class
+        if payload.cash_flow_class is not None
+        else old_cash_flow_class
+    )
+    new_is_cash_equivalent = (
+        payload.is_cash_equivalent
+        if payload.is_cash_equivalent is not None
+        else old_is_cash_equivalent
+    )
+    if new_is_cash_equivalent and new_cash_flow_class != "excluded":
+        raise HTTPException(
+            status_code=422,
+            detail="Cash equivalent accounts must use the excluded cash flow class",
+        )
 
     account = await repo_update(
         ctx.session,
         account_id=UUID(account_id),
-        tenant_id=UUID(ctx.user.business_id),
+        tenant_id=tenant_id,
         name=payload.name,
+        cash_flow_class=payload.cash_flow_class,
+        is_cash_equivalent=payload.is_cash_equivalent,
     )
     if not account:
         from fastapi.responses import JSONResponse
         return JSONResponse(status_code=404, content={"detail": "Account not found"})
+    if (
+        old_cash_flow_class != account.cash_flow_class
+        or old_is_cash_equivalent != account.is_cash_equivalent
+    ):
+        await _log_account_action(
+            ctx,
+            "cash_flow_classification_updated",
+            {
+                "account_id": str(account.id),
+                "old": {
+                    "cash_flow_class": old_cash_flow_class,
+                    "is_cash_equivalent": old_is_cash_equivalent,
+                },
+                "new": {
+                    "cash_flow_class": account.cash_flow_class,
+                    "is_cash_equivalent": account.is_cash_equivalent,
+                },
+            },
+            request,
+        )
     await scope_bump(ctx.user.business_id, TENANT_SCOPE, (ACCOUNTING,))
     return ok({
         "id": str(account.id),
@@ -505,6 +482,8 @@ async def update_account(account_id: str, payload: UpdateAccountRequest, ctx: Db
         "name": account.name,
         "account_type": account.account_type,
         "status": account.status,
+        "cash_flow_class": account.cash_flow_class,
+        "is_cash_equivalent": account.is_cash_equivalent,
     })
 
 
@@ -526,14 +505,6 @@ async def toggle_account_status(account_id: str, payload: ToggleAccountStatusReq
     if not account:
         from fastapi.responses import JSONResponse
         return JSONResponse(status_code=404, content={"detail": "Account not found"})
-    return ok({
-        "id": str(account.id),
-        "tenant_id": str(account.tenant_id),
-        "code": account.code,
-        "name": account.name,
-        "account_type": account.account_type,
-        "status": account.status,
-    })
     await scope_bump(ctx.user.business_id, TENANT_SCOPE, (ACCOUNTING,))
     return ok({
         "id": str(account.id),
@@ -542,6 +513,8 @@ async def toggle_account_status(account_id: str, payload: ToggleAccountStatusReq
         "name": account.name,
         "account_type": account.account_type,
         "status": account.status,
+        "cash_flow_class": account.cash_flow_class,
+        "is_cash_equivalent": account.is_cash_equivalent,
     })
 
 
@@ -587,6 +560,7 @@ async def create_journal(payload: CreateJournalRequest, ctx: DbTenantDep):
         ref_id=payload.reference_id,
         ref_type=payload.ref_type,
         store_id=_required_store_id(payload.store_id, "journal"),
+        accounting_date=payload.accounting_date or datetime.now(UTC).date(),
     )
     await _log_account_action(
         ctx,
@@ -742,29 +716,83 @@ async def cash_flow(
     to_date: str | None = Query(None, description="End date (default: today)"),
     store_id: str | None = Query(None, description="Filter to one store (omit for all stores)"),
 ):
-    from_dt = datetime.fromisoformat(from_date) if from_date else None
-    to_dt = datetime.fromisoformat(to_date) if to_date else None
+    try:
+        from_dt = datetime.fromisoformat(from_date) if from_date else None
+        to_dt = datetime.fromisoformat(to_date) if to_date else None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Dates must be valid ISO dates")
     # A bare date means "the whole of that day": journal legs posted during
     # the to_date itself must counted, not silently dropped at midnight.
     if to_date and len(to_date) == 10 and to_dt is not None:
         to_dt = to_dt + timedelta(days=1) - timedelta(microseconds=1)
     from .repository import get_cash_flow
 
-    result = await _acct_read(
-        ctx,
-        fetch=lambda: get_cash_flow(
-            ctx.session, UUID(ctx.user.business_id), from_dt, to_dt,
-            store_id=UUID(_validated_store_id(store_id)) if store_id else None,
-        ),
-        fields={"cash_flow": 1, "from": from_date or "", "to": to_date or "", "store": store_id or ""},
-        store_id=store_id,
-    )
-    inflows = [{"account_id": i.get("journal_number", ""), "account_code": i.get("journal_number", ""), "account_name": i.get("description", ""), "amount": float(i.get("amount", 0))} for i in result.get("operating", {}).get("inflows", [])]
-    outflows = [{"account_id": o.get("journal_number", ""), "account_code": o.get("journal_number", ""), "account_name": o.get("description", ""), "amount": float(o.get("amount", 0))} for o in result.get("operating", {}).get("outflows", [])]
+    try:
+        result = await _acct_read(
+            ctx,
+            fetch=lambda: get_cash_flow(
+                ctx.session, UUID(ctx.user.business_id), from_dt, to_dt,
+                store_id=UUID(_validated_store_id(store_id)) if store_id else None,
+            ),
+            fields={"cash_flow": 1, "from": from_date or "", "to": to_date or "", "store": store_id or ""},
+            store_id=store_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def category_response(category: str) -> dict:
+        section = result.get(category, {})
+
+        def lines(direction: str) -> list[dict]:
+            return [
+                {
+                    "account_id": item.get("account_id", ""),
+                    "account_code": item.get("account_code", ""),
+                    "account_name": item.get("account_name", ""),
+                    "journal_number": item.get("journal_number", ""),
+                    "date": item.get("date", ""),
+                    "description": item.get("description", ""),
+                    "amount": float(item.get("amount", 0)),
+                }
+                for item in section.get(direction, [])
+            ]
+
+        return {
+            "inflows": lines("inflows"),
+            "outflows": lines("outflows"),
+            "net": float(section.get("net", 0)),
+        }
+
+    operating = category_response("operating")
+    inflows = [
+        {
+            "account_id": item.get("journal_number", ""),
+            "account_code": item.get("journal_number", ""),
+            "account_name": item.get("description", ""),
+            "amount": float(item.get("amount", 0)),
+        }
+        for item in result.get("inflows", [])
+    ]
+    outflows = [
+        {
+            "account_id": item.get("journal_number", ""),
+            "account_code": item.get("journal_number", ""),
+            "account_name": item.get("description", ""),
+            "amount": float(item.get("amount", 0)),
+        }
+        for item in result.get("outflows", [])
+    ]
     return ok({
+        "period": result.get("period", {}),
+        "operating": operating,
+        "investing": category_response("investing"),
+        "financing": category_response("financing"),
+        "excluded": category_response("excluded"),
         "inflows": inflows,
         "outflows": outflows,
-        "net_cash_flow": result.get("net_cash_flow", 0),
+        "total_inflows": result.get("total_inflows", 0),
+        "total_outflows": result.get("total_outflows", 0),
+        "net_cash_flow": result.get("net_cash_flow", operating.get("net", 0)),
     })
 
 
@@ -976,6 +1004,7 @@ async def remit_tax(payload: TaxRemitRequest, ctx: DbTenantDep, request: Request
         ref_type="tax_remittance",
         ref_id=None,
         store_id=store_uuid,
+        accounting_date=payload.payment_date,
     )
 
     import json
@@ -994,7 +1023,7 @@ async def remit_tax(payload: TaxRemitRequest, ctx: DbTenantDep, request: Request
                     "account_code": payload.account_code,
                     "amount": payload.amount,
                     "method": payload.method,
-                    "payment_date": payload.payment_date,
+                    "payment_date": payload.payment_date.isoformat(),
                     "store_id": store_uuid,
                     "actor_role": ctx.user.role,
                 }
@@ -1155,12 +1184,6 @@ async def record_ar_payment(
         store_id=store_id,
         idempotency_key=idempotency_key,
         request_fingerprint=fingerprint,
-        payment_date=payment_date,
-        amount=payload.amount,
-        debit_code="1000",
-        credit_code="1100",
-        description=f"AR payment: {parent.invoice_number}",
-        ref_type="ar_payment",
         record_payment=lambda: rpc.record_ar_payment(
             session=ctx.session,
             business_id=ctx.user.business_id,
@@ -1400,12 +1423,6 @@ async def record_ap_payment(
         store_id=store_id,
         idempotency_key=idempotency_key,
         request_fingerprint=fingerprint,
-        payment_date=payment_date,
-        amount=payload.amount,
-        debit_code="2000",
-        credit_code="1000",
-        description=f"AP payment: {parent.bill_number}",
-        ref_type="ap_payment",
         record_payment=lambda: rpc.record_ap_payment(
             session=ctx.session,
             business_id=ctx.user.business_id,
