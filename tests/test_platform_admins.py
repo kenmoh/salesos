@@ -20,6 +20,7 @@ from app.platform.auth import (
     platform_totp_enable,
     platform_totp_setup,
 )
+from app.platform.access import PlatformAccess
 
 
 def _admin(**overrides):
@@ -42,6 +43,14 @@ def _auth_patches(admin, verify_totp_result=True):
     """Everything platform_login touches outside the DB."""
     return [
         patch("app.platform.auth._get_admin_by_email", AsyncMock(return_value=admin)),
+        patch(
+            "app.platform.auth.resolve_platform_access",
+            AsyncMock(
+                return_value=PlatformAccess(
+                    roles=(admin.role,), permissions=("platform:tenants:read",)
+                )
+            ),
+        ),
         patch("app.platform.auth.verify_password", MagicMock(return_value=True)),
         patch("app.platform.auth.create_access_token", MagicMock(return_value=("AT", "keep"))),
         patch(
@@ -73,6 +82,8 @@ class TestPlatformLogin2FA:
         result = await _run_login()
         assert result["tokens"]["access_token"] == "AT"
         assert result["admin"]["email"] == _admin().email
+        assert result["admin"]["roles"] == ["admin"]
+        assert result["admin"]["permissions"] == ["platform:tenants:read"]
 
     async def test_totp_admin_without_code_is_challenged(self):
         with pytest.raises(PlatformTotpRequired):
@@ -155,7 +166,7 @@ def _platform_app():
 def _platform_token_data(admin_id: str):
     from app.core.platform_deps import PlatformUserData
 
-    return PlatformUserData(
+    user = PlatformUserData(
         {
             "sub": admin_id,
             "bid": "platform",
@@ -166,6 +177,15 @@ def _platform_token_data(admin_id: str):
             "type": "access",
         }
     )
+    user.set_access(
+        ["admin"],
+        [
+            "platform:admins:create",
+            "platform:admins:update",
+            "platform:admins:block",
+        ],
+    )
+    return user
 
 
 def _exec_result(admin, scalar_one=True):
@@ -179,12 +199,14 @@ def _exec_result(admin, scalar_one=True):
 
 
 def _mock_session(query_result=None):
+    readonly_role = MagicMock(id=uuid4(), name="readonly", is_system=True)
     session = AsyncMock()
     session.__aenter__.return_value = session
     session.__aexit__.return_value = None
     session.begin.return_value.__aenter__.return_value = session
     session.begin.return_value.__aexit__.return_value = None
     session.add = MagicMock()
+    session.add_all = MagicMock()
     session.flush = AsyncMock()
     session.delete = AsyncMock()
     session.scalar = AsyncMock(return_value=None)
@@ -193,7 +215,7 @@ def _mock_session(query_result=None):
         or MagicMock(
             scalar_one_or_none=MagicMock(return_value=None),
             scalar=MagicMock(return_value=0),
-            scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[]))),
+            scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[readonly_role]))),
         )
     )
     return session
@@ -220,7 +242,13 @@ def admin_env():
 @pytest.fixture
 async def admin_client(admin_env):
     application, _session, _admin_id = admin_env
-    with patch("app.platform.audit.log_platform_audit", new_callable=AsyncMock):
+    with (
+        patch("app.platform.audit.log_platform_audit", new_callable=AsyncMock),
+        patch(
+            "app.platform.routes.resolve_platform_access",
+            AsyncMock(return_value=PlatformAccess(roles=("admin",), permissions=())),
+        ),
+    ):
         async with AsyncClient(
             transport=ASGITransport(app=application), base_url="http://test"
         ) as ac:
@@ -239,7 +267,7 @@ class TestAdminsHTTP:
         assert resp.status_code == 201, resp.text
         added = session.add.call_args.args[0]
         assert added.email == "new@sos.ng"
-        assert added.role == "admin"
+        assert added.role == "readonly"
 
     async def test_create_admin_rejects_short_password(self, admin_env, admin_client):
         resp = await admin_client.post(
@@ -247,12 +275,13 @@ class TestAdminsHTTP:
         )
         assert resp.status_code == 400
 
-    async def test_create_admin_rejects_bad_role(self, admin_env, admin_client):
+    async def test_non_super_creator_cannot_assign_custom_role(self, admin_env, admin_client):
         resp = await admin_client.post(
             self.ROUTE,
             json={"email": "a@b.ng", "full_name": "A", "password": "longenough1", "role": "boss"},
         )
-        assert resp.status_code == 400
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["data"]["role"] == "readonly"
 
     async def test_create_admin_conflicts_on_dup_email(self, admin_env, admin_client):
         _, session, _admin_id = admin_env

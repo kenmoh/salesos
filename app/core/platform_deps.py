@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import decode_access_token, is_token_blacklisted
+from app.platform.access import permission_for_platform_route, resolve_platform_access
 from app.platform.models import PlatformAdmin
 
 bearer = HTTPBearer(auto_error=False)
@@ -15,15 +16,21 @@ bearer = HTTPBearer(auto_error=False)
 class PlatformUserData:
     def __init__(self, payload: dict):
         self.admin_id = payload["sub"]
-        self.role = payload["role"]
-        self.permissions: list[str] = payload.get("perms", [])
+        self.role = payload.get("role", "")
+        self.roles: list[str] = []
+        self.permissions: list[str] = []
+        self.is_super_admin = False
         self.jti = payload["jti"]
         self.exp = payload["exp"]
 
+    def set_access(self, roles: list[str], permissions: list[str]) -> None:
+        self.roles = roles
+        self.permissions = permissions
+        self.is_super_admin = "super_admin" in roles
+        self.role = "super_admin" if self.is_super_admin else (roles[0] if roles else "")
+
     def has_perm(self, perm: str) -> bool:
-        if "platform:*" in self.permissions:
-            return True
-        return perm in self.permissions
+        return self.is_super_admin or perm in self.permissions
 
 
 class PlatformContext:
@@ -77,6 +84,9 @@ async def get_platform_context(
                     status.HTTP_403_FORBIDDEN, "Platform admin account is inactive or not found"
                 )
 
+            access = await resolve_platform_access(session, admin.id)
+            user.set_access(list(access.roles), list(access.permissions))
+
             yield PlatformContext(user, session)
 
 
@@ -84,11 +94,26 @@ PlatformDep = Annotated[PlatformContext, Depends(get_platform_context)]
 
 
 def require_platform_permission(perm: str):
-    async def guard(ctx: PlatformDep):
-        if not ctx.user.has_perm(perm):
+    async def guard(ctx: PlatformDep, request: Request):
+        required_permission = perm
+        if perm == "platform:*":
+            route = request.scope.get("route")
+            route_path = getattr(route, "path", request.url.path)
+            required_permission = permission_for_platform_route(request.method, route_path)
+            if required_permission is None:
+                if ctx.user.is_super_admin or (
+                    request.method == "PATCH" and route_path == "/platform/admins/{admin_id}"
+                ):
+                    return
+                raise HTTPException(
+                    status.HTTP_403_FORBIDDEN,
+                    "No platform permission is configured for this endpoint",
+                )
+        if not ctx.user.has_perm(required_permission):
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN,
-                f"Permission denied: '{perm}'",
+                f"Permission denied: '{required_permission}'",
             )
 
+    guard.required_permission = perm
     return guard

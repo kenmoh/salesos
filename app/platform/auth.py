@@ -5,8 +5,7 @@ from jose import ExpiredSignatureError, JWTError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.platform.models import PlatformAdmin
-
+from app.platform.access import platform_identity_access, resolve_platform_access
 from app.core.config import settings
 from app.core.device import describe_request
 from app.core.security import (
@@ -39,9 +38,6 @@ class PlatformTotpRequired(Exception):
     """Raised when a login needs a TOTP code the client did not send."""
 
 
-PLATFORM_ROLE_RANK = {"super_admin": 100, "admin": 85, "support": 60, "readonly": 20}
-
-
 async def _get_admin_by_email(session: AsyncSession, email: str) -> PlatformAdmin | None:
     result = await session.execute(select(PlatformAdmin).where(PlatformAdmin.email == email))
     return result.scalar_one_or_none()
@@ -63,12 +59,14 @@ async def platform_login(
         if not admin.totp_secret or not verify_totp(admin.totp_secret, totp_code):
             raise PlatformAuthError("Invalid TOTP code")
 
-    perms = ["platform:*"]
-    role_str = admin.role
+    access = await resolve_platform_access(session, admin.id)
+    if not access.roles:
+        raise PlatformAuthError("Platform admin has no assigned role")
+    identity_access = platform_identity_access(access.roles, access.permissions)
+    role_str = identity_access["role"]
 
-    access_token, _ = create_access_token(str(admin.id), "platform", role_str, perms)
+    access_token, _ = create_access_token(str(admin.id), "platform", role_str, [])
     sid = generate_session_id()
-    refresh_token, _ = create_access_token(str(admin.id), "platform", role_str, perms)
 
     from app.core.security import create_refresh_token
 
@@ -102,7 +100,7 @@ async def platform_login(
             "id": str(admin.id),
             "email": admin.email,
             "full_name": admin.full_name,
-            "role": admin.role,
+            **identity_access,
             "totp_enabled": bool(admin.totp_enabled),
         },
     }
@@ -180,8 +178,9 @@ async def platform_refresh(*, session: AsyncSession, raw_token: str) -> dict:
         select(PlatformAdmin).where(PlatformAdmin.id == UUID(payload["sub"]))
     )
     admin_obj = admin.scalar_one_or_none()
-    role_str = admin_obj.role if admin_obj else "admin"
-    perms = ["platform:*"]
+    access = await resolve_platform_access(session, admin_obj.id) if admin_obj else None
+    identity_access = platform_identity_access(access.roles, access.permissions) if access else {}
+    role_str = identity_access.get("role", "")
 
-    new_access, _ = create_access_token(payload["sub"], "platform", role_str, perms)
+    new_access, _ = create_access_token(payload["sub"], "platform", role_str, [])
     return {"access_token": new_access, "refresh_token": new_refresh}

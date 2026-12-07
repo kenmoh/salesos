@@ -1,21 +1,34 @@
 import json
 from datetime import date
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel
-from sqlalchemy import Date, and_, case, cast, desc, func, select, text
+from pydantic import BaseModel, Field
+from sqlalchemy import Date, and_, case, cast, desc, distinct, func, select, text
 from sqlalchemy.orm import aliased
 
 from app.core.platform_deps import PlatformDep, require_platform_permission
 from app.core.ratelimit import auth_rate_limit
 from app.core.responses import ok, paginated
-from app.platform.access import assert_platform_role
-from app.platform.models import FeeType, PlatformAdmin, PlatformSetting
+from app.platform.access import (
+    assert_platform_permission,
+    assert_super_admin,
+    platform_identity_access,
+    resolve_platform_access,
+)
+from app.platform.models import (
+    FeeType,
+    PlatformAdmin,
+    PlatformAdminRole,
+    PlatformPermission,
+    PlatformRole,
+    PlatformRolePermission,
+    PlatformSetting,
+)
 
 
 def require_super_admin(ctx: PlatformDep):
-    if ctx.user.role != "super_admin":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Super admin required")
+    assert_super_admin(ctx)
 
 
 def _tenant_currency(tenant) -> str:
@@ -62,13 +75,32 @@ class CreateAdminRequest(BaseModel):
     email: str
     full_name: str
     password: str
-    role: str = "admin"
+    role: str | None = None
+    roles: list[str] = Field(default_factory=list)
 
 
 class AdminUpdateRequest(BaseModel):
     status: str | None = None
     role: str | None = None
     full_name: str | None = None
+
+
+class PlatformRoleCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+    description: str | None = Field(default=None, max_length=255)
+
+
+class PlatformRoleUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=50)
+    description: str | None = Field(default=None, max_length=255)
+
+
+class PlatformRolePermissionsRequest(BaseModel):
+    permissions: list[str] = Field(default_factory=list)
+
+
+class PlatformAdminRolesRequest(BaseModel):
+    roles: list[str] = Field(min_length=1)
 
 
 class AdminPasswordResetRequest(BaseModel):
@@ -144,7 +176,7 @@ async def refresh(payload: PlatformRefreshRequest):
                 raise HTTPException(status_code=401, detail=str(e))
 
 
-@router.get("/auth/me", dependencies=[Depends(require_platform_permission("platform:*"))])
+@router.get("/auth/me")
 async def me(ctx: PlatformDep):
     from app.common.bridge import _get_shared_engine
     from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
@@ -164,7 +196,9 @@ async def me(ctx: PlatformDep):
                     "id": str(admin.id),
                     "email": admin.email,
                     "full_name": admin.full_name,
-                    "role": admin.role,
+                    **platform_identity_access(
+                        tuple(ctx.user.roles), tuple(ctx.user.permissions)
+                    ),
                     "status": admin.status,
                     "totp_enabled": bool(admin.totp_enabled),
                     "last_login_at": admin.last_login_at.isoformat()
@@ -180,18 +214,257 @@ async def me(ctx: PlatformDep):
             )
 
 
-@router.post(
-    "/auth/totp/setup", dependencies=[Depends(require_platform_permission("platform:*"))]
+def _role_response(role: PlatformRole, permissions: list[str], assigned_count: int) -> dict:
+    return {
+        "id": str(role.id),
+        "name": role.name,
+        "description": role.description,
+        "is_system": role.is_system,
+        "permissions": permissions,
+        "assigned_admin_count": assigned_count,
+    }
+
+
+async def _get_platform_role(ctx: PlatformDep, role_id: str) -> PlatformRole:
+    from uuid import UUID
+
+    try:
+        parsed_id = UUID(role_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Platform role not found")
+    role = await ctx.session.get(PlatformRole, parsed_id)
+    if not role:
+        raise HTTPException(status_code=404, detail="Platform role not found")
+    return role
+
+
+@router.get("/permissions", dependencies=[Depends(require_super_admin)])
+async def list_platform_permissions(ctx: PlatformDep):
+    permissions = (
+        await ctx.session.execute(
+            select(PlatformPermission).order_by(
+                PlatformPermission.resource, PlatformPermission.action
+            )
+        )
+    ).scalars().all()
+    return ok(
+        [
+            {
+                "key": permission.key,
+                "resource": permission.resource,
+                "action": permission.action,
+                "description": permission.description,
+            }
+            for permission in permissions
+        ]
+    )
+
+
+@router.get("/roles", dependencies=[Depends(require_super_admin)])
+async def list_platform_roles(ctx: PlatformDep):
+    roles = (
+        await ctx.session.execute(select(PlatformRole).order_by(PlatformRole.name))
+    ).scalars().all()
+    items = []
+    for role in roles:
+        permissions = (
+            await ctx.session.execute(
+                select(PlatformPermission.key)
+                .join(
+                    PlatformRolePermission,
+                    PlatformRolePermission.permission_id == PlatformPermission.id,
+                )
+                .where(PlatformRolePermission.role_id == role.id)
+                .order_by(PlatformPermission.key)
+            )
+        ).scalars().all()
+        assigned_count = (
+            await ctx.session.execute(
+                select(func.count(PlatformAdminRole.admin_id)).where(
+                    PlatformAdminRole.role_id == role.id
+                )
+            )
+        ).scalar() or 0
+        items.append(_role_response(role, list(permissions), int(assigned_count)))
+    return ok(items)
+
+
+@router.post("/roles", status_code=201, dependencies=[Depends(require_super_admin)])
+async def create_platform_role(payload: PlatformRoleCreateRequest, ctx: PlatformDep):
+    from app.platform.audit import log_platform_audit
+
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Role name is required")
+    if name.lower() in {role.lower() for role in PLATFORM_ROLES}:
+        raise HTTPException(status_code=400, detail="Built-in role names are reserved")
+    exists = await ctx.session.scalar(select(PlatformRole.id).where(PlatformRole.name == name))
+    if exists:
+        raise HTTPException(status_code=409, detail="A platform role with this name already exists")
+
+    role = PlatformRole(name=name, description=payload.description, is_system=False)
+    ctx.session.add(role)
+    await ctx.session.flush()
+    await log_platform_audit(
+        ctx.session,
+        admin_id=UUID(ctx.user.admin_id),
+        action="platform_role.create",
+        resource="platform_role",
+        resource_id=str(role.id),
+        details={"name": role.name, "description": role.description},
+    )
+    return ok(_role_response(role, [], 0))
+
+
+@router.patch("/roles/{role_id}", dependencies=[Depends(require_super_admin)])
+async def update_platform_role(
+    role_id: str, payload: PlatformRoleUpdateRequest, ctx: PlatformDep
+):
+    from app.platform.audit import log_platform_audit
+
+    role = await _get_platform_role(ctx, role_id)
+    before = {"name": role.name, "description": role.description}
+    if payload.name is not None and payload.name.strip() != role.name:
+        if role.is_system:
+            raise HTTPException(status_code=400, detail="Built-in role names cannot be changed")
+        name = payload.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Role name is required")
+        if name.lower() in {built_in.lower() for built_in in PLATFORM_ROLES}:
+            raise HTTPException(status_code=400, detail="Built-in role names are reserved")
+        exists = await ctx.session.scalar(
+            select(PlatformRole.id).where(
+                PlatformRole.name == name,
+                PlatformRole.id != role.id,
+            )
+        )
+        if exists:
+            raise HTTPException(
+                status_code=409, detail="A platform role with this name already exists"
+            )
+        role.name = name
+    if "description" in payload.model_fields_set:
+        role.description = payload.description
+    await ctx.session.flush()
+    await log_platform_audit(
+        ctx.session,
+        admin_id=UUID(ctx.user.admin_id),
+        action="platform_role.update",
+        resource="platform_role",
+        resource_id=str(role.id),
+        details={
+            "before": before,
+            "after": {"name": role.name, "description": role.description},
+        },
+    )
+    return ok(_role_response(role, [], 0))
+
+
+@router.put(
+    "/roles/{role_id}/permissions", dependencies=[Depends(require_super_admin)]
 )
+async def replace_platform_role_permissions(
+    role_id: str, payload: PlatformRolePermissionsRequest, ctx: PlatformDep
+):
+    from app.platform.audit import log_platform_audit
+
+    role = await _get_platform_role(ctx, role_id)
+    if role.name == "super_admin":
+        raise HTTPException(status_code=400, detail="Super admin permissions are immutable")
+    requested = sorted(set(payload.permissions))
+    known = set(
+        (
+            await ctx.session.execute(
+                select(PlatformPermission.key).where(PlatformPermission.key.in_(requested))
+            )
+        )
+        .scalars()
+        .all()
+    ) if requested else set()
+    unknown = sorted(set(requested) - known)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"Unknown platform permissions: {unknown}")
+
+    current_rows = (
+        await ctx.session.execute(
+            select(PlatformRolePermission).where(PlatformRolePermission.role_id == role.id)
+        )
+    ).scalars().all()
+    current_ids = [row.permission_id for row in current_rows]
+    current_permission_rows = (
+        await ctx.session.execute(
+            select(PlatformPermission.id, PlatformPermission.key).where(
+                PlatformPermission.id.in_(current_ids)
+            )
+        )
+    ).all() if current_ids else []
+    current_by_key = {key: permission_id for permission_id, key in current_permission_rows}
+    permission_rows = (
+        await ctx.session.execute(
+            select(PlatformPermission).where(PlatformPermission.key.in_(requested))
+        )
+    ).scalars().all() if requested else []
+    requested_by_key = {row.key: row for row in permission_rows}
+    requested_permission_ids = {permission.id for permission in permission_rows}
+    for row in current_rows:
+        if row.permission_id not in requested_permission_ids:
+            await ctx.session.delete(row)
+    ctx.session.add_all(
+        [
+            PlatformRolePermission(role_id=role.id, permission_id=permission.id)
+            for key, permission in requested_by_key.items()
+            if key not in current_by_key
+        ]
+    )
+    await ctx.session.flush()
+    await log_platform_audit(
+        ctx.session,
+        admin_id=UUID(ctx.user.admin_id),
+        action="platform_role.permissions.replace",
+        resource="platform_role",
+        resource_id=str(role.id),
+        details={"before": sorted(current_by_key), "after": requested},
+    )
+    return ok({"role_id": str(role.id), "permissions": requested})
+
+
+@router.delete("/roles/{role_id}", dependencies=[Depends(require_super_admin)])
+async def delete_platform_role(role_id: str, ctx: PlatformDep):
+    from app.platform.audit import log_platform_audit
+
+    role = await _get_platform_role(ctx, role_id)
+    if role.is_system:
+        raise HTTPException(status_code=400, detail="Built-in roles cannot be deleted")
+    assigned_count = (
+        await ctx.session.execute(
+            select(func.count(PlatformAdminRole.admin_id)).where(
+                PlatformAdminRole.role_id == role.id
+            )
+        )
+    ).scalar() or 0
+    if assigned_count:
+        raise HTTPException(status_code=409, detail="Reassign platform admins before deleting this role")
+    await log_platform_audit(
+        ctx.session,
+        admin_id=UUID(ctx.user.admin_id),
+        action="platform_role.delete",
+        resource="platform_role",
+        resource_id=str(role.id),
+        details={"name": role.name, "description": role.description},
+    )
+    await ctx.session.delete(role)
+    await ctx.session.flush()
+    return ok({"deleted": role_id})
+
+
+@router.post("/auth/totp/setup")
 async def totp_setup(ctx: PlatformDep):
     from app.platform.auth import platform_totp_setup
 
     return ok(await platform_totp_setup(session=ctx.session, admin_id=ctx.user.admin_id))
 
 
-@router.post(
-    "/auth/totp/verify", dependencies=[Depends(require_platform_permission("platform:*"))]
-)
+@router.post("/auth/totp/verify")
 async def totp_verify(payload: PlatformTotpVerifyRequest, ctx: PlatformDep):
     from app.platform.auth import platform_totp_enable
 
@@ -202,9 +475,7 @@ async def totp_verify(payload: PlatformTotpVerifyRequest, ctx: PlatformDep):
     return ok(None, message="TOTP enabled")
 
 
-@router.post(
-    "/auth/totp/disable", dependencies=[Depends(require_platform_permission("platform:*"))]
-)
+@router.post("/auth/totp/disable")
 async def totp_disable(payload: PlatformTotpDisableRequest, ctx: PlatformDep):
     from app.platform.auth import platform_totp_disable
 
@@ -221,6 +492,86 @@ async def totp_disable(payload: PlatformTotpDisableRequest, ctx: PlatformDep):
 
 
 # ── Platform admins ───────────────────────────────────────────────
+
+
+async def _admin_role_name_map(session, admin_ids: list[UUID]) -> dict[UUID, list[str]]:
+    if not admin_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(PlatformAdminRole.admin_id, PlatformRole.name)
+            .join(PlatformRole, PlatformRole.id == PlatformAdminRole.role_id)
+            .where(PlatformAdminRole.admin_id.in_(admin_ids))
+            .order_by(PlatformRole.name)
+        )
+    ).all()
+    role_map: dict[UUID, list[str]] = {admin_id: [] for admin_id in admin_ids}
+    for admin_id, role_name in rows:
+        role_map[admin_id].append(role_name)
+    return role_map
+
+
+async def _active_super_admin_count(session) -> int:
+    return (
+        await session.execute(
+            select(func.count(distinct(PlatformAdmin.id)))
+            .join(PlatformAdminRole, PlatformAdminRole.admin_id == PlatformAdmin.id)
+            .join(PlatformRole, PlatformRole.id == PlatformAdminRole.role_id)
+            .where(PlatformAdmin.status == "active", PlatformRole.name == "super_admin")
+        )
+    ).scalar() or 0
+
+
+async def _replace_platform_admin_roles(ctx: PlatformDep, admin: PlatformAdmin, names: list[str]):
+    from app.platform.audit import log_platform_audit
+
+    assert_super_admin(ctx)
+    requested = sorted(set(names))
+    if not requested:
+        raise HTTPException(status_code=400, detail="A platform admin must have at least one role")
+    if "super_admin" in requested:
+        raise HTTPException(status_code=400, detail="Super admin cannot be assigned to accounts")
+
+    current_access = await resolve_platform_access(ctx.session, admin.id)
+    if current_access.is_super_admin:
+        raise HTTPException(status_code=400, detail="Super admin assignments are immutable")
+    if requested == list(current_access.roles):
+        return requested
+    role_rows = (
+        await ctx.session.execute(select(PlatformRole).where(PlatformRole.name.in_(requested)))
+    ).scalars().all()
+    if len(role_rows) != len(requested):
+        raise HTTPException(status_code=400, detail="One or more platform roles do not exist")
+
+    old_assignments = (
+        await ctx.session.execute(
+            select(PlatformAdminRole).where(PlatformAdminRole.admin_id == admin.id)
+        )
+    ).scalars().all()
+    requested_role_ids = {role.id for role in role_rows}
+    current_role_ids = {assignment.role_id for assignment in old_assignments}
+    for assignment in old_assignments:
+        if assignment.role_id not in requested_role_ids:
+            await ctx.session.delete(assignment)
+    actor_id = UUID(ctx.user.admin_id)
+    ctx.session.add_all(
+        [
+            PlatformAdminRole(admin_id=admin.id, role_id=role.id, assigned_by=actor_id)
+            for role in role_rows
+            if role.id not in current_role_ids
+        ]
+    )
+    admin.role = requested[0]
+    await ctx.session.flush()
+    await log_platform_audit(
+        ctx.session,
+        admin_id=actor_id,
+        action="admin.roles.update",
+        resource="platform_admin",
+        resource_id=str(admin.id),
+        details={"before": list(current_access.roles), "after": requested},
+    )
+    return requested
 
 
 @router.get("/admins", dependencies=[Depends(require_platform_permission("platform:*"))])
@@ -252,6 +603,7 @@ async def list_admins(
             .limit(page_size)
         )
     ).scalars().all()
+    roles_by_admin = await _admin_role_name_map(ctx.session, [admin.id for admin in rows])
 
     return ok(
         {
@@ -260,7 +612,8 @@ async def list_admins(
                     "id": str(a.id),
                     "email": a.email,
                     "full_name": a.full_name,
-                    "role": a.role,
+                    "role": roles_by_admin.get(a.id, [""])[0],
+                    "roles": roles_by_admin.get(a.id, []),
                     "status": a.status,
                     "totp_enabled": bool(a.totp_enabled),
                     "last_login_at": a.last_login_at.isoformat() if a.last_login_at else None,
@@ -284,10 +637,7 @@ async def create_admin(payload: CreateAdminRequest, ctx: PlatformDep):
     from app.core.security import hash_password
     from app.platform.audit import log_platform_audit
 
-    assert_platform_role(ctx, "admin")
-
-    if payload.role not in PLATFORM_ROLES:
-        raise HTTPException(status_code=400, detail="Invalid role")
+    assert_platform_permission(ctx, "platform:admins:create")
     if len(payload.password) < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
 
@@ -297,22 +647,46 @@ async def create_admin(payload: CreateAdminRequest, ctx: PlatformDep):
     if exists:
         raise HTTPException(status_code=409, detail="An admin with this email already exists")
 
+    requested_roles = payload.roles or ([payload.role] if payload.role else [])
+    if not ctx.user.is_super_admin:
+        requested_roles = ["readonly"]
+    elif not requested_roles:
+        requested_roles = ["readonly"]
+    requested_roles = sorted(set(requested_roles))
+    if "super_admin" in requested_roles:
+        raise HTTPException(status_code=400, detail="Super admin cannot be assigned to accounts")
+    role_rows = (
+        await ctx.session.execute(
+            select(PlatformRole).where(PlatformRole.name.in_(requested_roles))
+        )
+    ).scalars().all()
+    if len(role_rows) != len(requested_roles):
+        raise HTTPException(status_code=400, detail="One or more platform roles do not exist")
+
     admin = PlatformAdmin(
         email=payload.email,
         password_hash=hash_password(payload.password),
         full_name=payload.full_name,
-        role=payload.role,
+        role=requested_roles[0],
     )
     ctx.session.add(admin)
+    await ctx.session.flush()
+    actor_id = UUID(ctx.user.admin_id)
+    ctx.session.add_all(
+        [
+            PlatformAdminRole(admin_id=admin.id, role_id=role.id, assigned_by=actor_id)
+            for role in role_rows
+        ]
+    )
     await ctx.session.flush()
 
     await log_platform_audit(
         ctx.session,
-        admin_id=ctx.user.admin_id,
+        admin_id=actor_id,
         action="admin.create",
         resource="platform_admin",
         resource_id=str(admin.id),
-        details={"email": payload.email, "role": payload.role},
+        details={"email": payload.email, "roles": requested_roles},
     )
     return ok(
         {
@@ -320,6 +694,7 @@ async def create_admin(payload: CreateAdminRequest, ctx: PlatformDep):
             "email": admin.email,
             "full_name": admin.full_name,
             "role": admin.role,
+            "roles": requested_roles,
             "status": admin.status,
         }
     )
@@ -332,8 +707,6 @@ async def create_admin(payload: CreateAdminRequest, ctx: PlatformDep):
 async def update_admin(admin_id: str, payload: AdminUpdateRequest, ctx: PlatformDep):
     from app.platform.audit import log_platform_audit
 
-    assert_platform_role(ctx, "admin")
-
     admin_row = (
         await ctx.session.execute(select(PlatformAdmin).where(PlatformAdmin.id == admin_id))
     ).scalar_one_or_none()
@@ -341,43 +714,21 @@ async def update_admin(admin_id: str, payload: AdminUpdateRequest, ctx: Platform
         raise HTTPException(status_code=404, detail="Admin not found")
 
     changes: dict = {}
+    current_access = await resolve_platform_access(ctx.session, admin_row.id)
 
     if payload.role is not None and payload.role != admin_row.role:
-        assert_platform_role(ctx, "super_admin")
-        if payload.role not in PLATFORM_ROLES:
-            raise HTTPException(status_code=400, detail="Invalid role")
-        if admin_row.role == "super_admin" and payload.role != "super_admin":
-            active_supers = (
-                await ctx.session.execute(
-                    select(func.count(PlatformAdmin.id)).where(
-                        PlatformAdmin.role == "super_admin",
-                        PlatformAdmin.status == "active",
-                    )
-                )
-            ).scalar() or 0
-            if active_supers <= 1:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Cannot demote the last active super admin",
-                )
-        changes["role"] = {"from": admin_row.role, "to": payload.role}
-        admin_row.role = payload.role
+        assert_super_admin(ctx)
+        new_roles = await _replace_platform_admin_roles(ctx, admin_row, [payload.role])
+        changes["roles"] = {"from": list(current_access.roles), "to": new_roles}
 
     if payload.status is not None and payload.status != admin_row.status:
+        assert_platform_permission(ctx, "platform:admins:block")
         if payload.status not in ("active", "disabled"):
             raise HTTPException(status_code=400, detail="Invalid status")
-        if admin_row.id == ctx.user.admin_id and payload.status != "active":
+        if str(admin_row.id) == str(ctx.user.admin_id) and payload.status != "active":
             raise HTTPException(status_code=400, detail="You cannot disable your own account")
-        if admin_row.role == "super_admin" and payload.status != "active":
-            active_supers = (
-                await ctx.session.execute(
-                    select(func.count(PlatformAdmin.id)).where(
-                        PlatformAdmin.role == "super_admin",
-                        PlatformAdmin.status == "active",
-                    )
-                )
-            ).scalar() or 0
-            if active_supers <= 1:
+        if current_access.is_super_admin and payload.status != "active":
+            if await _active_super_admin_count(ctx.session) <= 1:
                 raise HTTPException(
                     status_code=400,
                     detail="Cannot disable the last active super admin",
@@ -390,6 +741,7 @@ async def update_admin(admin_id: str, payload: AdminUpdateRequest, ctx: Platform
             await revoke_all_sessions(str(admin_row.id))
 
     if payload.full_name is not None and payload.full_name != admin_row.full_name:
+        assert_platform_permission(ctx, "platform:admins:update")
         changes["full_name"] = {"from": admin_row.full_name, "to": payload.full_name}
         admin_row.full_name = payload.full_name
 
@@ -398,7 +750,7 @@ async def update_admin(admin_id: str, payload: AdminUpdateRequest, ctx: Platform
     if changes:
         await log_platform_audit(
             ctx.session,
-            admin_id=ctx.user.admin_id,
+            admin_id=UUID(ctx.user.admin_id),
             action="admin.update",
             resource="platform_admin",
             resource_id=str(admin_row.id),
@@ -411,9 +763,58 @@ async def update_admin(admin_id: str, payload: AdminUpdateRequest, ctx: Platform
             "email": admin_row.email,
             "full_name": admin_row.full_name,
             "role": admin_row.role,
+            "roles": (await resolve_platform_access(ctx.session, admin_row.id)).roles,
             "status": admin_row.status,
         }
     )
+
+
+@router.put("/admins/{admin_id}/roles", dependencies=[Depends(require_super_admin)])
+async def replace_admin_roles(
+    admin_id: str, payload: PlatformAdminRolesRequest, ctx: PlatformDep
+):
+    admin = (
+        await ctx.session.execute(select(PlatformAdmin).where(PlatformAdmin.id == admin_id))
+    ).scalar_one_or_none()
+    if not admin:
+        raise HTTPException(status_code=404, detail="Admin not found")
+    roles = await _replace_platform_admin_roles(ctx, admin, payload.roles)
+    return ok({"admin_id": str(admin.id), "roles": roles})
+
+
+@router.delete(
+    "/admins/{admin_id}", dependencies=[Depends(require_platform_permission("platform:*"))]
+)
+async def delete_admin(admin_id: str, ctx: PlatformDep):
+    from app.core.security import revoke_all_sessions
+    from app.platform.audit import log_platform_audit
+
+    assert_platform_permission(ctx, "platform:admins:delete")
+    admin = (
+        await ctx.session.execute(select(PlatformAdmin).where(PlatformAdmin.id == admin_id))
+    ).scalar_one_or_none()
+    if not admin:
+        raise HTTPException(status_code=404, detail="Admin not found")
+    if str(admin.id) == str(ctx.user.admin_id):
+        raise HTTPException(status_code=400, detail="You cannot delete your own account")
+
+    access = await resolve_platform_access(ctx.session, admin.id)
+    if access.is_super_admin and admin.status == "active":
+        if await _active_super_admin_count(ctx.session) <= 1:
+            raise HTTPException(status_code=400, detail="Cannot delete the last active super admin")
+
+    await log_platform_audit(
+        ctx.session,
+        admin_id=UUID(ctx.user.admin_id),
+        action="admin.delete",
+        resource="platform_admin",
+        resource_id=str(admin.id),
+        details={"email": admin.email, "roles": list(access.roles)},
+    )
+    await revoke_all_sessions(str(admin.id))
+    await ctx.session.delete(admin)
+    await ctx.session.flush()
+    return ok({"deleted": admin_id})
 
 
 @router.get(
@@ -440,6 +841,7 @@ async def get_admin(admin_id: str, ctx: PlatformDep):
         )
     ).scalars().all()
     sessions = await list_user_sessions(str(admin_row.id))
+    access = await resolve_platform_access(ctx.session, admin_row.id)
 
     return ok(
         {
@@ -447,6 +849,8 @@ async def get_admin(admin_id: str, ctx: PlatformDep):
             "email": admin_row.email,
             "full_name": admin_row.full_name,
             "role": admin_row.role,
+            "roles": list(access.roles),
+            "permissions": list(access.permissions) if ctx.user.is_super_admin else [],
             "status": admin_row.status,
             "totp_enabled": bool(admin_row.totp_enabled),
             "last_login_at": admin_row.last_login_at.isoformat()
@@ -483,7 +887,7 @@ async def revoke_admin_sessions(admin_id: str, ctx: PlatformDep):
     from app.core.security import revoke_all_sessions
     from app.platform.audit import log_platform_audit
 
-    assert_platform_role(ctx, "admin")
+    assert_platform_permission(ctx, "platform:admins:sessions_revoke")
     admin_row = (
         await ctx.session.execute(select(PlatformAdmin).where(PlatformAdmin.id == admin_id))
     ).scalar_one_or_none()
@@ -512,7 +916,7 @@ async def reset_admin_password(
     from app.core.security import hash_password, revoke_all_sessions, validate_password_strength
     from app.platform.audit import log_platform_audit
 
-    assert_platform_role(ctx, "super_admin")
+    assert_platform_permission(ctx, "platform:admins:password_reset")
     admin_row = (
         await ctx.session.execute(select(PlatformAdmin).where(PlatformAdmin.id == admin_id))
     ).scalar_one_or_none()
@@ -557,7 +961,7 @@ async def create_tenant(payload: CreateTenantRequest, ctx: PlatformDep):
     from app.common.bridge import create_tenant as bridge_create_tenant
     from app.core.security import hash_password
 
-    assert_platform_role(ctx, "admin")
+    assert_platform_permission(ctx, "platform:tenants:create")
 
     result = await bridge_create_tenant(
         business_name=payload.business_name,
@@ -1005,7 +1409,7 @@ async def update_tenant(tenant_id: str, payload: TenantUpdateRequest, ctx: Platf
     from app.platform.models import PlatformTenantStatusHistory
     from app.tenancy.models import Tenant
 
-    assert_platform_role(ctx, "admin")
+    assert_platform_permission(ctx, "platform:tenants:update")
 
     result = await ctx.session.execute(select(Tenant).where(Tenant.id == tenant_id))
     tenant = result.scalar_one_or_none()
@@ -1114,7 +1518,7 @@ async def delete_tenant(
     from app.platform.audit import log_platform_audit
     from app.tenancy.models import Tenant
 
-    assert_platform_role(ctx, "admin")
+    assert_platform_permission(ctx, "platform:tenants:delete")
 
     result = await ctx.session.execute(select(Tenant).where(Tenant.id == tenant_id))
     tenant = result.scalar_one_or_none()
@@ -3343,7 +3747,7 @@ async def create_commission(payload: CommissionCreate, request: Request, ctx: Pl
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformCommission
 
-    assert_platform_role(ctx, "admin")
+    assert_platform_permission(ctx, "platform:billing:manage")
 
     if payload.fee_type not in [e.value for e in FeeType]:
         raise HTTPException(
@@ -3423,7 +3827,7 @@ async def contact_inbox(
 async def contact_mark(message_id: str, payload: ContactStatusRequest, ctx: PlatformDep):
     from app.contact import routes as contact_routes
 
-    assert_platform_role(ctx, "support")
+    assert_platform_permission(ctx, "platform:messages:manage")
 
     row = await contact_routes.platform_update_message_status(
         ctx.session, message_id, payload.status
@@ -3457,7 +3861,7 @@ async def waitlist_signups(
 async def waitlist_mark(signup_id: str, payload: WaitlistStatusRequest, ctx: PlatformDep):
     from app.waitlist import routes as waitlist_routes
 
-    assert_platform_role(ctx, "support")
+    assert_platform_permission(ctx, "platform:waitlist:manage")
 
     try:
         row = await waitlist_routes.platform_update_signup_status(
@@ -3545,7 +3949,7 @@ async def update_commission(
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformCommission
 
-    assert_platform_role(ctx, "admin")
+    assert_platform_permission(ctx, "platform:billing:manage")
 
     result = await ctx.session.execute(
         select(PlatformCommission).where(PlatformCommission.id == commission_id)
@@ -3620,7 +4024,7 @@ async def delete_commission(commission_id: str, request: Request, ctx: PlatformD
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformCommission
 
-    assert_platform_role(ctx, "admin")
+    assert_platform_permission(ctx, "platform:billing:manage")
 
     result = await ctx.session.execute(
         select(PlatformCommission).where(PlatformCommission.id == commission_id)
@@ -3848,7 +4252,7 @@ async def clear_debt(payload: ClearDebtRequest, request: Request, ctx: PlatformD
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformFeeLedger
 
-    assert_platform_role(ctx, "admin")
+    assert_platform_permission(ctx, "platform:billing:manage")
 
     query = (
         select(PlatformFeeLedger)

@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from uuid import UUID, uuid4
 
-from sqlalchemy import Boolean, DateTime, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -82,6 +82,86 @@ class PlatformAdmin(StoreFlowBase):
         nullable=False,
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
+    )
+
+
+class PlatformRole(StoreFlowBase):
+    """Role definitions for platform administrator accounts."""
+
+    __tablename__ = "platform_roles"
+    __table_args__ = (UniqueConstraint("name", name="uq_platform_roles_name"),)
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(String(50), nullable=False)
+    description: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    is_system: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+
+class PlatformPermission(StoreFlowBase):
+    """A platform-scoped resource and action permission."""
+
+    __tablename__ = "platform_permissions"
+    __table_args__ = (
+        UniqueConstraint("key", name="uq_platform_permissions_key"),
+        UniqueConstraint("resource", "action", name="uq_platform_permissions_resource_action"),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    key: Mapped[str] = mapped_column(String(100), nullable=False)
+    resource: Mapped[str] = mapped_column(String(60), nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(40), nullable=False)
+    description: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class PlatformRolePermission(StoreFlowBase):
+    """Join table assigning platform permissions to platform roles."""
+
+    __tablename__ = "platform_role_permissions"
+
+    role_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("platform_roles.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    permission_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("platform_permissions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+
+
+class PlatformAdminRole(StoreFlowBase):
+    """Join table assigning platform roles to accounts with an audit actor."""
+
+    __tablename__ = "platform_admin_roles"
+    __table_args__ = (Index("ix_platform_admin_roles_role_id", "role_id"),)
+
+    admin_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("platform_admins.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    role_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("platform_roles.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    assigned_by: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("platform_admins.id", ondelete="SET NULL"), nullable=True
+    )
+    assigned_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
 
