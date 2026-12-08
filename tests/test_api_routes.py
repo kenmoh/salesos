@@ -688,6 +688,22 @@ class TestInventory:
         assert "data" in body
         assert "total" in body
 
+    async def test_store_products_category_filter_is_passed_to_bridge(self, client):
+        category_id = "00000000-0000-0000-0000-000000000002"
+        resp = await client.get(
+            "/inventory/00000000-0000-0000-0000-000000000001/products",
+            params={"category": category_id},
+        )
+        assert resp.status_code == 200
+        assert bridge.get_store_products.await_args.kwargs["category"] == category_id
+
+    async def test_store_products_rejects_invalid_category(self, client):
+        resp = await client.get(
+            "/inventory/00000000-0000-0000-0000-000000000001/products",
+            params={"category": "not-a-uuid"},
+        )
+        assert resp.status_code == 400
+
     async def test_add_store_product(self, client):
         resp = await client.post(
             "/inventory/00000000-0000-0000-0000-000000000001/products",
