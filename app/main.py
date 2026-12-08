@@ -174,10 +174,16 @@ def create_app() -> FastAPI:
     from app.platform.routes import router as platform_router
     from app.platform.analytics_extra import router as platform_analytics_router
     from app.platform.management import router as platform_management_router
+    from app.platform.releases import (
+        public_router as app_updates_router,
+        router as platform_releases_router,
+    )
 
     app.include_router(platform_router, prefix=prefix)
     app.include_router(platform_management_router, prefix=prefix)
     app.include_router(platform_analytics_router, prefix=prefix)
+    app.include_router(platform_releases_router, prefix=prefix)
+    app.include_router(app_updates_router, prefix=prefix)
 
     from app.billing import routes as billing_routes
 

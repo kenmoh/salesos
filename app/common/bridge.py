@@ -2667,12 +2667,13 @@ async def sync_store_products(tenant_id: str, store_id: str) -> dict:
 @cached(
     prefix="store_products:list",
     ttl=30,
-    key_func=lambda tenant_id, store_id, search=None, page=1, page_size=50, **kw: f"{store_id}:{search or ''}:{page}:{page_size}",
+    key_func=lambda tenant_id, store_id, search=None, category=None, page=1, page_size=50, **kw: f"{store_id}:{search or ''}:{category or ''}:{page}:{page_size}",
 )
 async def get_store_products(
     tenant_id: str,
     store_id: str,
     search: str | None = None,
+    category: str | None = None,
     page: int = 1,
     page_size: int = 50,
 ) -> dict:
@@ -2686,6 +2687,7 @@ async def get_store_products(
         tenant_id: Unique identifier of the tenant.
         store_id: Unique identifier of the store to query products for.
         search: Optional search term to filter products by name.
+        category: Optional category UUID to filter products by category.
         page: Page number for pagination (1-indexed).
         page_size: Number of items per page.
 
@@ -2723,6 +2725,8 @@ async def get_store_products(
         )
         if search:
             query = query.where(Product.name.ilike(f"%{search}%"))
+        if category:
+            query = query.where(Product.category_id == UUID(category))
         query = query.order_by(Product.name).limit(page_size).offset((page - 1) * page_size)
         result = await session.execute(query)
         rows = result.all()
@@ -2743,6 +2747,8 @@ async def get_store_products(
         )
         if search:
             count_query = count_query.where(Product.name.ilike(f"%{search}%"))
+        if category:
+            count_query = count_query.where(Product.category_id == UUID(category))
         count_result = await session.execute(count_query)
         total = count_result.scalar() or 0
 

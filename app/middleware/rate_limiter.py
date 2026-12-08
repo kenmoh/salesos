@@ -25,7 +25,10 @@ class DistributedRateLimiterMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request: Request, call_next):
-        if request.url.path in ("/health", "/ready"):
+        # The update check has its own per-IP budget because a store network
+        # can put many devices behind one public address.
+        path = request.url.path.rstrip("/")
+        if path in ("/health", "/ready", "/api/v1/app/updates/check"):
             return await call_next(request)
 
         ip = (

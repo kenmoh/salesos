@@ -16,7 +16,19 @@ from datetime import UTC, datetime
 from enum import Enum
 from uuid import UUID, uuid4
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -433,3 +445,57 @@ class PlatformDataRequest(StoreFlowBase):
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AppRelease(StoreFlowBase):
+    """A published mobile app build and the oldest build it supports.
+
+    Releases are platform wide, not tenant scoped. Exactly one release per
+    platform may be active; the partial unique index enforces that rule while
+    the activation transaction keeps draft and retired history intact.
+    """
+
+    __tablename__ = "app_releases"
+    __table_args__ = (
+        UniqueConstraint(
+            "platform", "version_code", name="uq_app_releases_platform_version_code"
+        ),
+        CheckConstraint("platform IN ('android', 'ios')", name="ck_app_releases_platform"),
+        CheckConstraint("version_code >= 1", name="ck_app_releases_version_code"),
+        CheckConstraint(
+            "minimum_version_code >= 1 AND minimum_version_code <= version_code",
+            name="ck_app_releases_minimum_version_code",
+        ),
+        Index("ix_app_releases_platform_is_active", "platform", "is_active"),
+        Index(
+            "uq_app_releases_active_platform",
+            "platform",
+            unique=True,
+            postgresql_where=text("is_active"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    platform: Mapped[str] = mapped_column(String(16), nullable=False)
+    version_name: Mapped[str] = mapped_column(String(32), nullable=False)
+    version_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    minimum_version_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    release_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("platform_admins.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )

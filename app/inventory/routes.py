@@ -231,6 +231,7 @@ async def store_products(
     store_id: str,
     ctx: TenantDep,
     search: str | None = None,
+    category: str | None = None,
     page: int = 1,
     page_size: int = 50,
 ):
@@ -238,18 +239,27 @@ async def store_products(
     from app.common.scope_cache import CATALOG, scope_read
     try:
         UUID(store_id)
+        if category:
+            UUID(category)
     except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid store_id")
+        raise HTTPException(status_code=400, detail="Invalid store_id or category")
     result = await scope_read(
         tenant_id=ctx.user.business_id,
         store_id=store_id,
         scope=CATALOG,
-        fields={"products": store_id, "search": search or "", "page": page, "page_size": page_size},
+        fields={
+            "products": store_id,
+            "search": search or "",
+            "category": category or "",
+            "page": page,
+            "page_size": page_size,
+        },
         ttl=60,
         fetch=lambda: bridge.get_store_products(
             tenant_id=ctx.user.business_id,
             store_id=store_id,
             search=search,
+            category=category,
             page=page,
             page_size=page_size,
         ),

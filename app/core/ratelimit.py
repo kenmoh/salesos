@@ -57,3 +57,21 @@ def auth_rate_limit(max_requests: int = 5, window_seconds: int = 900):
         )
 
     return limiter
+
+
+def app_update_rate_limit(max_requests: int = 120, window_seconds: int = 60):
+    """Rate limit the public mobile update check on its own budget.
+
+    Store networks often share one public address, so this endpoint must not
+    consume the stricter anonymous general limit.
+    """
+
+    async def limiter(request: Request):
+        await check_rate_limit(
+            request,
+            namespace="app_updates",
+            max_requests=max_requests,
+            window_seconds=window_seconds,
+        )
+
+    return limiter
