@@ -12,6 +12,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 
 from app.common.db.session import get_db
@@ -100,6 +101,13 @@ async def _get_release(session, release_id: str) -> AppRelease:
     if not release:
         raise HTTPException(status_code=404, detail="Release not found")
     return release
+
+
+async def _flush_release(session, detail: str) -> None:
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=detail) from exc
 
 
 # ── Public update check ──────────────────────────────────────────
@@ -233,7 +241,10 @@ async def create_app_release(payload: AppReleaseCreate, ctx: PlatformDep):
         created_by=UUID(ctx.user.admin_id),
     )
     ctx.session.add(release)
-    await ctx.session.flush()
+    await _flush_release(
+        ctx.session,
+        "A release with this platform and version code already exists",
+    )
     await log_platform_audit(
         ctx.session,
         admin_id=UUID(ctx.user.admin_id),
@@ -294,7 +305,10 @@ async def update_app_release(
             detail="A release with this platform and version code already exists",
         )
 
-    await ctx.session.flush()
+    await _flush_release(
+        ctx.session,
+        "A release with this platform and version code already exists",
+    )
     await log_platform_audit(
         ctx.session,
         admin_id=UUID(ctx.user.admin_id),
@@ -359,7 +373,10 @@ async def activate_app_release(
             row.is_active = False
     release.is_active = True
     release.published_at = datetime.now(UTC)
-    await ctx.session.flush()
+    await _flush_release(
+        ctx.session,
+        "Another release for this platform was activated at the same time. Retry.",
+    )
 
     await log_platform_audit(
         ctx.session,
