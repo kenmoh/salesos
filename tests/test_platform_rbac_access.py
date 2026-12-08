@@ -106,3 +106,9 @@ def test_every_wildcard_guarded_route_maps_to_a_platform_permission():
                 ):
                     unmapped.append(f"{method} {route.path}")
     assert unmapped == []
+
+
+def test_platform_management_router_imports_with_grant_guards():
+    from app.platform import management
+
+    assert management.router.prefix == "/platform"

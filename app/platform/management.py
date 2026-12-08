@@ -16,7 +16,7 @@ from sqlalchemy import Date, and_, case, cast, desc, func, or_, select
 
 from app.core.platform_deps import PlatformDep, require_platform_permission
 from app.core.responses import ok
-from app.platform.access import assert_platform_role
+from app.platform.access import assert_platform_permission
 from app.platform.exporting import csv_response, parse_iso_date
 
 router = APIRouter(prefix="/platform", tags=["Platform Management"])
@@ -751,7 +751,7 @@ async def create_tenant_note(
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformTenantNote
 
-    assert_platform_role(ctx, "support")
+    assert_platform_permission(ctx, "platform:tenant_notes:manage")
     await _tenant_or_404(ctx, tenant_id)
     note = PlatformTenantNote(
         tenant_id=tenant_id,
@@ -797,7 +797,7 @@ async def update_tenant_note(
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformTenantNote
 
-    assert_platform_role(ctx, "support")
+    assert_platform_permission(ctx, "platform:tenant_notes:manage")
     note = (
         await ctx.session.execute(
             select(PlatformTenantNote).where(
@@ -842,7 +842,7 @@ async def delete_tenant_note(
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformTenantNote
 
-    assert_platform_role(ctx, "support")
+    assert_platform_permission(ctx, "platform:tenant_notes:manage")
     note = (
         await ctx.session.execute(
             select(PlatformTenantNote).where(
@@ -896,7 +896,7 @@ async def add_tenant_tag(
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformTenantTag
 
-    assert_platform_role(ctx, "support")
+    assert_platform_permission(ctx, "platform:tenant_tags:manage")
     await _tenant_or_404(ctx, tenant_id)
     tag = _normalize_tag(payload.tag)
     existing = (
@@ -936,7 +936,7 @@ async def remove_tenant_tag(
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformTenantTag
 
-    assert_platform_role(ctx, "support")
+    assert_platform_permission(ctx, "platform:tenant_tags:manage")
     normalized = _normalize_tag(tag)
     row = (
         await ctx.session.execute(
@@ -1042,7 +1042,7 @@ async def impersonate_tenant(
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformImpersonationLog
 
-    assert_platform_role(ctx, "admin")
+    assert_platform_permission(ctx, "platform:tenant_users:manage")
     tenant = await _tenant_or_404(ctx, tenant_id)
 
     if payload.user_id:
@@ -1285,7 +1285,7 @@ async def create_data_request(
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformDataRequest
 
-    assert_platform_role(ctx, "admin")
+    assert_platform_permission(ctx, "platform:data_requests:manage")
     await _tenant_or_404(ctx, payload.tenant_id)
     row = PlatformDataRequest(
         tenant_id=payload.tenant_id,
@@ -1330,7 +1330,7 @@ async def update_data_request(
     from app.platform.audit import log_platform_audit
     from app.platform.models import PlatformDataRequest
 
-    assert_platform_role(ctx, "admin")
+    assert_platform_permission(ctx, "platform:data_requests:manage")
     row = (
         await ctx.session.execute(
             select(PlatformDataRequest).where(PlatformDataRequest.id == request_id)
@@ -1373,10 +1373,7 @@ class BulkActionRequest(BaseModel):
     reason: str | None = None
 
 
-@router.post(
-    "/tenants/bulk",
-    dependencies=[Depends(require_platform_permission("platform:*"))],
-)
+@router.post("/tenants/bulk")
 async def bulk_tenant_action(
     payload: BulkActionRequest, request: Request, ctx: PlatformDep
 ):
@@ -1385,7 +1382,12 @@ async def bulk_tenant_action(
     from app.platform.routes import _reinstate_tenant_users, _suspend_tenant_users
     from app.tenancy.models import Tenant
 
-    assert_platform_role(ctx, "admin")
+    permission = (
+        "platform:tenant_tags:manage"
+        if payload.action in ("add_tag", "remove_tag")
+        else "platform:tenants:update"
+    )
+    assert_platform_permission(ctx, permission)
     results = []
     tag = _normalize_tag(payload.tag) if payload.tag else None
     if payload.action in ("add_tag", "remove_tag") and not tag:

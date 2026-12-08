@@ -13,6 +13,7 @@ from app.platform.models import (
     PlatformRole,
     PlatformRolePermission,
 )
+from app.platform.management import remove_tenant_tag
 from app.platform.routes import (
     PlatformRoleCreateRequest,
     PlatformRolePermissionsRequest,
@@ -53,6 +54,21 @@ def test_role_management_rejects_non_super_admin():
         require_super_admin(ctx)
 
     assert error.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_tag_removal_uses_granted_permission_instead_of_fixed_role():
+    ctx = _context(
+        roles=("readonly",), permissions=("platform:tenant_tags:manage",)
+    )
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = MagicMock()
+    ctx.session.execute = AsyncMock(return_value=result)
+
+    with patch("app.platform.audit.log_platform_audit", new_callable=AsyncMock):
+        await remove_tenant_tag("tenant-id", "priority", MagicMock(), ctx)
+
+    ctx.session.delete.assert_awaited_once()
 
 
 @pytest.mark.asyncio
