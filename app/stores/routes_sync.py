@@ -206,11 +206,11 @@ async def upload_business_logo(
 ):
 
     from app.tenancy.models import Tenant
-    from app.catalog.cloudinary_upload import _ensure_configured, _configured
+    from app.catalog import cloudinary_upload
     import cloudinary.uploader
 
-    _ensure_configured()
-    if not _configured:
+    cloudinary_upload._ensure_configured()
+    if not cloudinary_upload._configured:
         raise HTTPException(status_code=500, detail="Cloudinary not configured")
 
     contents = await file.read()
