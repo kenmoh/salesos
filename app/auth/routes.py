@@ -237,11 +237,19 @@ async def me(ctx: DbTenantDep):
     )
 
 
+class AutoCreateCartRequest(BaseModel):
+    # Optional for older clients, which only ever sent a toggle. New clients
+    # send the desired state so a retry cannot flip it back.
+    auto_create_cart: bool | None = None
+
+
 @router.patch(
     "/auto-create-cart",
     dependencies=[Depends(require_permission("auth:login"))],
 )
-async def toggle_auto_create_cart(ctx: DbTenantDep):
+async def toggle_auto_create_cart(
+    ctx: DbTenantDep, payload: AutoCreateCartRequest | None = None
+):
     from app.identity.models import User
     from sqlalchemy import select
 
@@ -249,7 +257,10 @@ async def toggle_auto_create_cart(ctx: DbTenantDep):
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    user.auto_create_cart = 0 if user.auto_create_cart else 1
+    if payload is not None and payload.auto_create_cart is not None:
+        user.auto_create_cart = 1 if payload.auto_create_cart else 0
+    else:
+        user.auto_create_cart = 0 if user.auto_create_cart else 1
     await ctx.session.flush()
     return ok({"auto_create_cart": bool(user.auto_create_cart)})
 

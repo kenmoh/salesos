@@ -2243,6 +2243,74 @@ class TestAuth:
         assert resp.status_code == 200
         assert "data" in resp.json()
 
+    async def test_auto_create_cart_sets_the_requested_state(self, app: FastAPI):
+        """The flag is set, not toggled, so a retry cannot flip it back."""
+        from types import SimpleNamespace
+
+        from app.core.dependencies import get_db, get_tenant_db_context
+
+        user = SimpleNamespace(auto_create_cart=0)
+        session = _make_session()
+        session.execute = AsyncMock(
+            return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=user))
+        )
+        ctx = TenantContext(user=_make_token_data(), session=session)
+
+        async def override_tenant():
+            yield ctx
+
+        async def override_db():
+            yield session
+
+        app.dependency_overrides[get_tenant_db_context] = override_tenant
+        app.dependency_overrides[get_db] = override_db
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            resp = await ac.patch(
+                f"{self.ROUTE}/auto-create-cart", json={"auto_create_cart": True}
+            )
+            again = await ac.patch(
+                f"{self.ROUTE}/auto-create-cart", json={"auto_create_cart": True}
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["data"]["auto_create_cart"] is True
+        assert again.json()["data"]["auto_create_cart"] is True
+        assert user.auto_create_cart == 1
+
+    async def test_auto_create_cart_toggles_for_older_clients(self, app: FastAPI):
+        """An older client sends no body, so the flag still flips."""
+        from types import SimpleNamespace
+
+        from app.core.dependencies import get_db, get_tenant_db_context
+
+        user = SimpleNamespace(auto_create_cart=0)
+        session = _make_session()
+        session.execute = AsyncMock(
+            return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=user))
+        )
+        ctx = TenantContext(user=_make_token_data(), session=session)
+
+        async def override_tenant():
+            yield ctx
+
+        async def override_db():
+            yield session
+
+        app.dependency_overrides[get_tenant_db_context] = override_tenant
+        app.dependency_overrides[get_db] = override_db
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            resp = await ac.patch(f"{self.ROUTE}/auto-create-cart")
+
+        assert resp.status_code == 200
+        assert resp.json()["data"]["auto_create_cart"] is True
+        assert user.auto_create_cart == 1
+
     async def test_verify_email(self, client):
         resp = await client.post(f"{self.ROUTE}/verify-email", json={"token": "x"})
         assert resp.status_code == 200
@@ -2470,6 +2538,7 @@ class TestSync:
         resp = await client.get("/business/settings")
         assert resp.status_code == 200
         assert "data" in resp.json()
+        assert resp.json()["data"]["show_tips"] is False
 
     async def test_update_business_settings(self, app: FastAPI):
         from types import SimpleNamespace
@@ -2525,6 +2594,53 @@ class TestSync:
         assert data["account_number"] == "0123456789"
         assert data["account_name"] == "N Ventures"
         assert data["bank_name"] == "Wema Bank"
+
+    async def test_update_business_settings_show_tips(self, app: FastAPI):
+        from types import SimpleNamespace
+
+        from app.core.dependencies import get_db, get_tenant_db_context
+
+        tenant = SimpleNamespace(
+            id=uuid4(),
+            business_name="Tips Co",
+            business_description=None,
+            owner_phone=None,
+            account_number=None,
+            account_name=None,
+            bank_name=None,
+            settings="{}",
+        )
+        session = _make_session()
+        session.execute = AsyncMock(
+            return_value=MagicMock(
+                scalar_one_or_none=MagicMock(return_value=tenant),
+            )
+        )
+        ctx = TenantContext(user=_make_token_data(), session=session)
+
+        async def override_tenant():
+            yield ctx
+
+        async def override_db():
+            yield session
+
+        app.dependency_overrides[get_tenant_db_context] = override_tenant
+        app.dependency_overrides[get_db] = override_db
+
+        # The flag is owner-only; the route's rank lookup needs a real tenant
+        # role graph, so stand in for the guard here.
+        with patch("app.stores.routes_sync.require_owner", AsyncMock()):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as ac:
+                resp = await ac.patch(
+                    "/business/settings", json={"show_tips": True}
+                )
+
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["show_tips"] is True
+        assert json.loads(tenant.settings)["show_tips"] is True
 
     async def test_business_permissions(self, client):
         resp = await client.get("/business/permissions")

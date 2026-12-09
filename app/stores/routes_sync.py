@@ -109,6 +109,7 @@ async def business_settings(ctx: DbTenantDep):
         account_name=tenant.account_name or tenant.business_name,
         bank_name=tenant.bank_name,
         allow_price_override=bool(settings.get("allow_price_override", False)),
+        show_tips=bool(settings.get("show_tips", False)),
         settings=settings,
     ))
 
@@ -142,11 +143,16 @@ async def update_business_settings(payload: BusinessUpdate, ctx: DbTenantDep):
     if payload.bank_name is not None:
         tenant.bank_name = payload.bank_name.strip() or None
 
-    # The price-override flag is the owner's decision, however it is sent.
+    # The price-override and tips-visibility flags are the owner's decisions,
+    # however they are sent.
     requested_override = payload.allow_price_override
-    if requested_override is None and payload.settings is not None:
-        requested_override = payload.settings.get("allow_price_override")
-    if requested_override is not None:
+    requested_show_tips = payload.show_tips
+    if payload.settings is not None:
+        if requested_override is None:
+            requested_override = payload.settings.get("allow_price_override")
+        if requested_show_tips is None:
+            requested_show_tips = payload.settings.get("show_tips")
+    if requested_override is not None or requested_show_tips is not None:
         await require_owner(ctx)
 
     # Merge into settings JSON
@@ -163,13 +169,19 @@ async def update_business_settings(payload: BusinessUpdate, ctx: DbTenantDep):
         settings["logo_url"] = payload.logo_url
     if payload.settings is not None:
         settings.update(
-            {k: v for k, v in payload.settings.items() if k != "allow_price_override"}
+            {
+                k: v
+                for k, v in payload.settings.items()
+                if k not in ("allow_price_override", "show_tips")
+            }
         )
         # System notifications are always enabled
         if "notification_types" in settings:
             settings["notification_types"]["system"] = True
     if requested_override is not None:
         settings["allow_price_override"] = bool(requested_override)
+    if requested_show_tips is not None:
+        settings["show_tips"] = bool(requested_show_tips)
     tenant.settings = json.dumps(settings)
 
     await ctx.session.flush()
@@ -191,6 +203,7 @@ async def update_business_settings(payload: BusinessUpdate, ctx: DbTenantDep):
         account_name=tenant.account_name or tenant.business_name,
         bank_name=tenant.bank_name,
         allow_price_override=bool(settings.get("allow_price_override", False)),
+        show_tips=bool(settings.get("show_tips", False)),
         settings=settings,
     ))
 
@@ -252,6 +265,7 @@ async def upload_business_logo(
         account_name=tenant.account_name or tenant.business_name,
         bank_name=tenant.bank_name,
         allow_price_override=bool(settings.get("allow_price_override", False)),
+        show_tips=bool(settings.get("show_tips", False)),
         settings=settings,
     )
     return ok(settings)

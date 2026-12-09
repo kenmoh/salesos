@@ -878,6 +878,8 @@ class BusinessSettings(_Base):
     account_name: str | None = None
     bank_name: str | None = None
     allow_price_override: bool = False
+    #: Whether cashiers see their tips (POS icon, My Tips views). Owner-managed.
+    show_tips: bool = False
     settings: dict = {}
 
 

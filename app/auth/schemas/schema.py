@@ -23,6 +23,7 @@ class BusinessUpdate(Base):
     bank_name: str | None = None
     settings: dict | None = None
     allow_price_override: bool | None = None
+    show_tips: bool | None = None
 
 
 class StoreCreate(Base):
