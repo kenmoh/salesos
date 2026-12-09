@@ -3496,8 +3496,9 @@ async def get_store_product(
     async with sdb_catalog.session() as session:
         from app.catalog.models import Product, Category
         prod_result = await session.execute(
-            select(Product.id, Product.name, Product.sku, Product.selling_price,
-                   Product.cost_price, Product.reorder_point, Product.image_url,
+            select(Product.id, Product.public_id, Product.name, Product.sku,
+                   Product.selling_price, Product.cost_price,
+                   Product.reorder_point, Product.image_url,
                    Product.status, Product.qr_url, Product.tax_ids,
                    Product.expiry_date, Product.expiry_warning_days,
                    Product.block_sale_after_expiry, Product.category_id,
@@ -3525,6 +3526,7 @@ async def get_store_product(
 
     return {
         "id": str(product_id),
+        "public_id": row.public_id,
         "name": name,
         "sku": sku,
         "selling_price": selling_price,
@@ -7341,12 +7343,18 @@ async def checkout_cart(
                 # Resolved from the product rows above, so what a line is taxed
                 # at is decided by the product and never by the caller.
                 line_taxes = product_taxes.get(str(pid), [])
+                sp = store_product_map.get(i.product_public_id)
+                unit_price = (
+                    Decimal(str(sp.selling_price))
+                    if sp
+                    else Decimal(str(product_map[i.product_public_id].selling_price))
+                )
 
                 sale_items.append(SaleItemLine(
                     product_id=pid,
                     product_name=product_map[i.product_public_id].name,
                     qty=i.qty,
-                    unit_price=Decimal(str(product_map[i.product_public_id].selling_price)),
+                    unit_price=unit_price,
                     extra=i.extra or Decimal("0"),
                     tax_id=UUID(line_taxes[0]["id"]) if line_taxes else None,
                     tax_rate=(
@@ -7620,12 +7628,14 @@ async def checkout_cart(
         sale_items = []
         for i in existing_items:
             line_taxes = legacy_product_taxes.get(str(getattr(i, "product_id", "")), [])
+            line_extra = Decimal(str(getattr(i, "extra", 0) or 0))
             sale_items.append(
                 SaleItemLine(
                     product_id=i.product_id,
                     product_name=i.name,
                     qty=Decimal(str(i.qty)),
                     unit_price=Decimal(str(i.unit_price)),
+                    extra=line_extra,
                     tax_id=UUID(line_taxes[0]["id"]) if line_taxes else None,
                     tax_rate=(
                         Decimal(str(sum(t["rate"] for t in line_taxes)))
@@ -7636,8 +7646,11 @@ async def checkout_cart(
                 )
             )
 
-        # Calculate subtotal
-        subtotal = sum(float(si.unit_price) * float(si.qty) for si in sale_items)
+        # Calculate subtotal (extra included: it is what the customer pays)
+        subtotal = sum(
+            (float(si.unit_price) + float(si.extra)) * float(si.qty)
+            for si in sale_items
+        )
 
         # Resolve discount
         discount_amount = Decimal("0")
@@ -7663,7 +7676,7 @@ async def checkout_cart(
                     discount_type=disc["discount_type"],
                     value=disc["value"],
                     buy_x_get_y_free_qty=disc.get("buy_x_get_y_free_qty", 0),
-                    cart_items=[{"qty": float(si.qty), "unit_price": float(si.unit_price)} for si in sale_items],
+                    cart_items=[{"qty": float(si.qty), "unit_price": float(si.unit_price) + float(si.extra)} for si in sale_items],
                 )
                 discount_amount = Decimal(str(disc_amount))
 

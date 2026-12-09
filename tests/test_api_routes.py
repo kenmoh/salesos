@@ -569,6 +569,55 @@ class TestCart:
         assert resp.status_code == 200
         assert "data" in resp.json()
 
+    async def test_checkout_forwards_line_overrides(self, client):
+        from app.common import bridge
+
+        with patch(
+            "app.cart.routes.require_price_override_enabled", AsyncMock()
+        ):
+            resp = await client.post(
+                f"{self.ROUTE}/x/checkout",
+                json={
+                    "items": [
+                        {
+                            "product_public_id": "prd_abc123",
+                            "qty": 2,
+                            "extra": 150,
+                        }
+                    ]
+                },
+            )
+
+        assert resp.status_code == 200
+        forwarded = bridge.checkout_cart.await_args.kwargs["items"]
+        assert forwarded[0]["product_public_id"] == "prd_abc123"
+        assert float(forwarded[0]["extra"]) == 150
+
+    async def test_checkout_accepts_a_product_uuid_for_older_clients(self, client):
+        """Older carts carry the UUID; the bridge resolves it to a public id."""
+        from app.common import bridge
+
+        product_id = str(uuid4())
+        with patch(
+            "app.cart.routes.require_price_override_enabled", AsyncMock()
+        ):
+            resp = await client.post(
+                f"{self.ROUTE}/x/checkout",
+                json={
+                    "items": [
+                        {
+                            "product_public_id": product_id,
+                            "qty": 1,
+                            "extra": 0,
+                        }
+                    ]
+                },
+            )
+
+        assert resp.status_code == 200
+        forwarded = bridge.checkout_cart.await_args.kwargs["items"]
+        assert forwarded[0]["product_public_id"] == product_id
+
     async def test_checkout_with_expired_blocked_stock_is_rejected(self, client):
         from app.common import bridge
 
@@ -687,6 +736,50 @@ class TestInventory:
         body = resp.json()
         assert "data" in body
         assert "total" in body
+
+    async def test_store_products_keep_public_id(self, client):
+        """The checkout API needs the short public id; the response must not drop it."""
+        from app.common import bridge
+
+        bridge.get_store_products.return_value = {
+            "items": [
+                {
+                    "id": "00000000-0000-0000-0000-000000000002",
+                    "public_id": "prd_abc123",
+                    "name": "Widget",
+                    "selling_price": 500,
+                    "qty": 20,
+                    "available": 20,
+                    "status": "active",
+                }
+            ],
+            "total": 1,
+            "page": 1,
+            "page_size": 50,
+        }
+        resp = await client.get("/inventory/00000000-0000-0000-0000-000000000001/products")
+        assert resp.status_code == 200
+        assert resp.json()["data"][0]["public_id"] == "prd_abc123"
+
+    async def test_store_product_detail_keeps_public_id(self, client):
+        from app.common import bridge
+
+        bridge.get_store_product.side_effect = None
+        bridge.get_store_product.return_value = {
+            "id": "pid",
+            "public_id": "prd_abc123",
+            "name": "Widget",
+            "selling_price": 500,
+            "qty": 20,
+            "available": 20,
+            "status": "active",
+            "history": [],
+        }
+        resp = await client.get(
+            "/inventory/00000000-0000-0000-0000-000000000001/products/pid"
+        )
+        assert resp.status_code == 200
+        assert resp.json()["data"]["public_id"] == "prd_abc123"
 
     async def test_store_products_category_filter_is_passed_to_bridge(self, client):
         category_id = "00000000-0000-0000-0000-000000000002"

@@ -145,6 +145,8 @@ class StoreProductsResponse(_Base):
 
 class StoreProductListItem(_Base):
     id: str = ""
+    #: Short public identifier the cart/checkout API uses for line items.
+    public_id: str = ""
     name: str = ""
     sku: str | None = None
     selling_price: float = 0
@@ -219,6 +221,8 @@ class StockMovementItem(_Base):
 
 class StoreProductDetail(_Base):
     id: str = ""
+    #: Short public identifier the cart/checkout API uses for line items.
+    public_id: str = ""
     name: str = ""
     sku: str | None = None
     selling_price: float = 0

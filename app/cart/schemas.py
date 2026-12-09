@@ -51,7 +51,9 @@ class RemoveItemCommand(BaseModel):
 
 
 class CheckoutItem(BaseModel):
-    product_public_id: str = Field(..., min_length=1, max_length=20)
+    #: Short public id, or a product UUID from an older client snapshot. The
+    #: bridge resolves UUIDs to public ids before pricing the line.
+    product_public_id: str = Field(..., min_length=1, max_length=36)
     qty: Decimal = Field(..., gt=0)
     store_id: UUID | None = None
     extra: Decimal | None = None
