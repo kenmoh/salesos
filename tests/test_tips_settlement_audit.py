@@ -35,7 +35,7 @@ def _token_data() -> TokenData:
             "sub": str(ACTOR_ID),
             "bid": str(TENANT_ID),
             "role": "admin",
-            "perms": ["tips:read", "tips:settle"],
+            "perms": ["tips:read", "tips:settle", "employees:read"],
             "jti": str(uuid.uuid4()),
             "exp": 9999999999,
         }
@@ -297,3 +297,119 @@ class TestSettlementAudit:
 
         assert resp.status_code == 400
         assert not _audit_rows(session), "a failed settlement must not log a payout"
+
+
+class TestSettlementInActivityTrail:
+    """The settlement audit row must reach the Activity Logs screen."""
+
+    def _activity_app(self, session):
+        from app.auth import routes as auth_routes
+
+        app = FastAPI()
+        app.include_router(auth_routes.router)
+
+        ctx = TenantContext(user=_token_data(), session=session)
+
+        async def override_tenant():
+            yield ctx
+
+        async def override_db():
+            yield session
+
+        app.dependency_overrides[get_tenant_context] = override_tenant
+        app.dependency_overrides[get_tenant_db_context] = override_tenant
+        app.dependency_overrides[get_db] = override_db
+        return app
+
+    async def test_settlement_row_is_listed_with_its_resource(self):
+        from datetime import UTC, datetime
+
+        from app.identity.models import AuthAuditLog
+
+        details = {
+            "settlement_id": str(uuid.uuid4()),
+            "cashier_id": str(CASHIER_ID),
+            "cashier_name": "Ken Moh",
+            "paid_by": str(ACTOR_ID),
+            "paid_by_name": "Ada Owner",
+            "amount": 400.0,
+            "tip_count": 1,
+            "period_start": "1970-01-01",
+            "period_end": "2026-12-11",
+            "note": "POS settlement for Ken Moh",
+            "paid_at": "2026-12-11T01:22:45+00:00",
+            "status": "paid",
+            "store_ids": [],
+            "tips": [],
+        }
+        row = AuthAuditLog(
+            user_id=ACTOR_ID,
+            tenant_id=TENANT_ID,
+            action="tips_settled",
+            details=json.dumps(details),
+            created_at=datetime(2026, 12, 11, 1, 22, 45, tzinfo=UTC),
+        )
+
+        session = _session()
+        session.execute = AsyncMock(
+            side_effect=[
+                MagicMock(all=MagicMock(return_value=[row])),
+                MagicMock(all=MagicMock(return_value=[])),
+            ]
+        )
+        app = self._activity_app(session)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            resp = await client.get("/auth/activity")
+
+        assert resp.status_code == 200
+        items = resp.json()["data"]["items"]
+        assert len(items) == 1
+        entry = items[0]
+        assert entry["action"] == "tips_settled"
+        assert entry["actor"] == str(ACTOR_ID)
+        assert entry["resource"] == "tip_settlement"
+        assert entry["resource_id"] == details["settlement_id"]
+        assert entry["detail"]["cashier_name"] == "Ken Moh"
+
+    async def test_settlement_rows_can_be_filtered_by_resource(self):
+        from datetime import UTC, datetime
+
+        from app.identity.models import AuthAuditLog
+
+        settlement = AuthAuditLog(
+            user_id=ACTOR_ID,
+            tenant_id=TENANT_ID,
+            action="tips_settled",
+            details=json.dumps({"settlement_id": str(uuid.uuid4())}),
+            created_at=datetime(2026, 12, 11, 1, 22, 45, tzinfo=UTC),
+        )
+        other = AuthAuditLog(
+            user_id=ACTOR_ID,
+            tenant_id=TENANT_ID,
+            action="login_success",
+            details=json.dumps({}),
+            created_at=datetime(2026, 12, 11, 1, 20, 0, tzinfo=UTC),
+        )
+
+        session = _session()
+        session.execute = AsyncMock(
+            side_effect=[
+                MagicMock(all=MagicMock(return_value=[settlement, other])),
+                MagicMock(all=MagicMock(return_value=[])),
+            ]
+        )
+        app = self._activity_app(session)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            resp = await client.get("/auth/activity?resource=tip_settlement")
+
+        assert resp.status_code == 200
+        items = resp.json()["data"]["items"]
+        assert [entry["action"] for entry in items] == ["tips_settled"]

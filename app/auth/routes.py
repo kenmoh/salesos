@@ -924,6 +924,7 @@ async def tenant_activity(
     action: str | None = None,
     user_id: str | None = None,
     store_id: str | None = None,
+    resource: str | None = None,
     days: int = 90,
     page: int = 1,
     page_size: int = 50,
@@ -969,9 +970,9 @@ async def tenant_activity(
     for r in auth_r.all():
         details = _norm_audit_details(r.details)
         approver = None
-        resource = None
-        resource_id = None
-        store_id = None
+        row_resource = None
+        row_resource_id = None
+        row_store_id = None
         if isinstance(details, dict):
             if r.action == "cart_void_approved":
                 supervisor = details.get("supervisor_id")
@@ -981,14 +982,14 @@ async def tenant_activity(
                 # Name the batch that was paid so the row points straight at
                 # the settlement. The cashier who earned the money and the
                 # staff member who made the payout both live in the details.
-                resource = "tip_settlement"
-                resource_id = details.get("settlement_id")
+                row_resource = "tip_settlement"
+                row_resource_id = details.get("settlement_id")
             single_store = details.get("store_id")
             store_ids = details.get("store_ids")
             if single_store:
-                store_id = str(single_store)
+                row_store_id = str(single_store)
             elif isinstance(store_ids, list) and len(store_ids) == 1:
-                store_id = str(store_ids[0])
+                row_store_id = str(store_ids[0])
         rows.append(
             {
                 "at": r.created_at,
@@ -997,9 +998,9 @@ async def tenant_activity(
                 "action": r.action,
                 "detail": details,
                 "status": "ok",
-                "resource": resource,
-                "resource_id": resource_id,
-                "store_id": store_id,
+                "resource": row_resource,
+                "resource_id": row_resource_id,
+                "store_id": row_store_id,
                 "approver": approver,
                 "ip_address": r.ip_address,
                 "user_agent": r.user_agent,
@@ -1048,6 +1049,8 @@ async def tenant_activity(
         rows = [r for r in rows if r["actor"] == user_id or r["approver"] == user_id]
     if store_id:
         rows = [r for r in rows if r.get("store_id") == store_id]
+    if resource:
+        rows = [r for r in rows if r.get("resource") == resource]
 
     rows.sort(key=lambda r: r["at"], reverse=True)
 
