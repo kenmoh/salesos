@@ -1,9 +1,10 @@
 """Cashier tip reporting and settlement endpoints."""
 
+import json
 from datetime import date
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.core.dependencies import DbTenantDep, require_permission
 from app.core.responses import DataResponse, PaginatedResponse, ok, paginated
@@ -81,6 +82,69 @@ def _settlement_result(settlement) -> SettlementResult:
         note=settlement.note,
         paid_by=str(settlement.paid_by),
         paid_at=settlement.paid_at,
+    )
+
+
+async def _log_settlement_audit(ctx, request, settlement, tips) -> None:
+    """Record who settled tips, and the full contents of the batch.
+
+    Writes one ``auth_audit_logs`` row per settlement, matching the
+    pattern the accounting routes already use so the Activity Logs
+    screen renders it without a bespoke endpoint.
+    """
+    from app.identity.models import AuthAuditLog
+
+    tenant_id = UUID(ctx.user.business_id)
+    tip_ids = [tip.id for tip in tips]
+
+    lines = await repo.tip_lines_for_audit(
+        ctx.session, tenant_id=tenant_id, tip_ids=tip_ids
+    )
+    names = await repo.user_display_names(
+        ctx.session,
+        tenant_id=tenant_id,
+        user_ids=[settlement.cashier_id, settlement.paid_by],
+    )
+
+    details = {
+        "settlement_id": str(settlement.id),
+        "cashier_id": str(settlement.cashier_id),
+        "cashier_name": names.get(settlement.cashier_id),
+        "paid_by": str(settlement.paid_by),
+        "paid_by_name": names.get(settlement.paid_by),
+        "amount": float(settlement.amount),
+        "tip_count": settlement.tip_count,
+        "period_start": settlement.period_start.isoformat(),
+        "period_end": settlement.period_end.isoformat(),
+        "note": settlement.note,
+        "paid_at": settlement.paid_at.isoformat() if settlement.paid_at else None,
+        "status": settlement.status,
+        "store_ids": sorted({str(tip.store_id) for tip, _, _ in lines}),
+        "tips": [
+            {
+                "tip_id": str(tip.id),
+                "sale_id": str(tip.sale_id),
+                "sale_number": sale_number,
+                "sale_item_id": str(tip.sale_item_id),
+                "product_name": product_name,
+                "store_id": str(tip.store_id),
+                "extra": float(tip.extra),
+                "qty": float(tip.qty),
+                "amount": float(tip.amount),
+            }
+            for tip, sale_number, product_name in lines
+        ],
+    }
+
+    ctx.session.add(
+        AuthAuditLog(
+            user_id=settlement.paid_by,
+            tenant_id=tenant_id,
+            action="tips_settled",
+            ip_address=request.client.host if request.client else None,
+            user_agent=(request.headers.get("user-agent") or "")[:500] or None,
+            details=json.dumps(details),
+        )
     )
 
 
@@ -164,7 +228,9 @@ async def tip_summary(
     status_code=201,
     dependencies=[Depends(require_permission("tips:settle"))],
 )
-async def create_settlement(payload: SettlementRequest, ctx: DbTenantDep):
+async def create_settlement(
+    payload: SettlementRequest, ctx: DbTenantDep, request: Request
+):
     if not await repo.cashier_exists(
         ctx.session,
         tenant_id=ctx.user.business_id,
@@ -193,6 +259,13 @@ async def create_settlement(payload: SettlementRequest, ctx: DbTenantDep):
         settlement.id,
         settlement.paid_at,
     )
+
+    # A payout of real money must be attributable after the fact. The
+    # settlement row itself only says who was paid; the audit entry says
+    # who pressed the button, how much, over which period, and exactly
+    # which sales made up the batch.
+    await _log_settlement_audit(ctx, request, settlement, tips)
+
     return ok(_settlement_result(settlement), message="settled")
 
 

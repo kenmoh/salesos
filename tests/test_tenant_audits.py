@@ -50,13 +50,17 @@ def _audit_rows(session) -> list[AuthAuditLog]:
 
 
 class TestAccountingAudits:
-    async def test_posting_a_journal_writes_an_audit_row(self, tenant_session):
+    async def test_posting_a_journal_writes_an_audit_row(
+        self, tenant_session, monkeypatch
+    ):
         app, _, session = tenant_session
 
         from app.accounting import routes as accounting_routes
 
-        accounting_routes.rpc.post_journal = AsyncMock(
-            return_value=str(uuid.uuid4())
+        monkeypatch.setattr(
+            accounting_routes.rpc,
+            "post_journal",
+            AsyncMock(return_value=str(uuid.uuid4())),
         )
 
         async with httpx.AsyncClient(

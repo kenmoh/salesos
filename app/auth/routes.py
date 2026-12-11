@@ -969,10 +969,26 @@ async def tenant_activity(
     for r in auth_r.all():
         details = _norm_audit_details(r.details)
         approver = None
-        if r.action == "cart_void_approved" and isinstance(details, dict):
-            supervisor = details.get("supervisor_id")
-            if supervisor:
-                approver = str(supervisor)
+        resource = None
+        resource_id = None
+        store_id = None
+        if isinstance(details, dict):
+            if r.action == "cart_void_approved":
+                supervisor = details.get("supervisor_id")
+                if supervisor:
+                    approver = str(supervisor)
+            elif r.action == "tips_settled":
+                # Name the batch that was paid so the row points straight at
+                # the settlement. The cashier who earned the money and the
+                # staff member who made the payout both live in the details.
+                resource = "tip_settlement"
+                resource_id = details.get("settlement_id")
+            single_store = details.get("store_id")
+            store_ids = details.get("store_ids")
+            if single_store:
+                store_id = str(single_store)
+            elif isinstance(store_ids, list) and len(store_ids) == 1:
+                store_id = str(store_ids[0])
         rows.append(
             {
                 "at": r.created_at,
@@ -981,9 +997,9 @@ async def tenant_activity(
                 "action": r.action,
                 "detail": details,
                 "status": "ok",
-                "resource": None,
-                "resource_id": None,
-                "store_id": str(details.get("store_id")) if isinstance(details, dict) and details.get("store_id") else None,
+                "resource": resource,
+                "resource_id": resource_id,
+                "store_id": store_id,
                 "approver": approver,
                 "ip_address": r.ip_address,
                 "user_agent": r.user_agent,

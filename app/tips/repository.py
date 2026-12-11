@@ -310,3 +310,51 @@ async def cashier_exists(session: AsyncSession, *, tenant_id: UUID, cashier_id: 
         )
     )
     return result.scalar_one_or_none() is not None
+
+
+async def tip_lines_for_audit(
+    session: AsyncSession, *, tenant_id: UUID, tip_ids: list[UUID]
+):
+    """Join the given tips with their sale number and product name.
+
+    The settlement audit trail records every line that was paid, so the
+    trail can answer "which sales made up this payout" without a second
+    round trip to the ledger.
+    """
+    if not tip_ids:
+        return []
+    query = (
+        select(
+            CashierTip,
+            Sale.sale_number,
+            SaleItem.product_name,
+        )
+        .join(Sale, Sale.id == CashierTip.sale_id)
+        .outerjoin(SaleItem, SaleItem.id == CashierTip.sale_item_id)
+        .where(
+            CashierTip.tenant_id == tenant_id,
+            CashierTip.id.in_(tip_ids),
+        )
+        .order_by(CashierTip.earned_at, CashierTip.id)
+    )
+    return (await session.execute(query)).all()
+
+
+async def user_display_names(
+    session: AsyncSession, *, tenant_id: UUID, user_ids: list[UUID]
+) -> dict[UUID, str]:
+    """Resolve display names for the audit trail.
+
+    The settlement row names two people — the cashier being paid and the
+    staff member who made the payout — so the audit entry can say who did
+    what without the reader having to resolve UUIDs by hand.
+    """
+    if not user_ids:
+        return {}
+    result = await session.execute(
+        select(User.id, User.full_name).where(
+            User.id.in_(user_ids),
+            User.tenant_id == tenant_id,
+        )
+    )
+    return {user_id: full_name for user_id, full_name in result.all()}
