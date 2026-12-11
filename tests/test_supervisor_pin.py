@@ -437,3 +437,64 @@ class TestVoidCartItem:
             assert resp.status_code == 200
             assert captured_command is not None
             assert captured_command.approved_by == supervisor_id
+
+
+class TestClearCart:
+    """POST /cart/{cart_id}/clear — supervisor PIN override for bulk clear."""
+
+    @pytest.fixture
+    def cashier_app(self):
+        """App whose token is a cashier (no cart:delete permission)."""
+        from app.cart import routes as cart
+        from app.core.dependencies import get_tenant_context, get_tenant_db_context
+
+        perms = [p for p in ALL_PERMISSIONS if p != "cart:delete"]
+        ctx = TenantContext(user=_make_token_data(perms), session=_make_session())
+
+        application = FastAPI()
+        application.include_router(cart.router)
+
+        async def override_tenant():
+            yield ctx
+
+        application.dependency_overrides[get_tenant_context] = override_tenant
+        application.dependency_overrides[get_tenant_db_context] = override_tenant
+
+        return application
+
+    @patch("app.common.bridge.clear_cart", new_callable=AsyncMock)
+    async def test_clear_cart_allows_cashier_with_supervisor_pin(
+        self, mock_clear, cashier_app
+    ):
+        """Cashier without cart:delete can clear the cart via supervisor PIN."""
+        mock_clear.return_value = {"cleared": 2}
+        cart_id = uuid4()
+
+        async with AsyncClient(
+            transport=ASGITransport(app=cashier_app), base_url="http://test"
+        ) as ac:
+            resp = await ac.post(
+                f"/cart/{cart_id}/clear",
+                json={"supervisor_pin": "1234"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["data"]["cleared"] == 2
+        mock_clear.assert_awaited_once()
+
+    @patch(
+        "app.common.bridge.clear_cart",
+        new_callable=AsyncMock,
+        side_effect=ValueError("invalid_supervisor_pin"),
+    )
+    async def test_clear_cart_rejects_invalid_pin(self, mock_clear, cashier_app):
+        """Invalid supervisor PIN → 403."""
+        async with AsyncClient(
+            transport=ASGITransport(app=cashier_app), base_url="http://test"
+        ) as ac:
+            resp = await ac.post(
+                f"/cart/{uuid4()}/clear",
+                json={"supervisor_pin": "9999"},
+            )
+
+        assert resp.status_code == 403

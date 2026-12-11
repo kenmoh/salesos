@@ -564,9 +564,11 @@ class SaleDetail(_Base):
     status: str = "pending"
     customer_name: str | None = None
     customer_phone: str | None = None
+    store_id: str | None = None
     subtotal: float = 0
     discount: float = 0
     tax: float = 0
+    tax_breakdown: list[dict] = []
     total: float = 0
     amount_paid: float = 0
     payment_methods: dict | None = None

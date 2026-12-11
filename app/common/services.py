@@ -261,6 +261,7 @@ async def get_sale(*, session: AsyncSession, business_id: str, sale_id: str) -> 
         "status": sale.status or "pending",
         "customer_name": sale.customer_name,
         "customer_phone": None,
+        "store_id": str(sale.store_id) if sale.store_id else None,
         "subtotal": float(sale.subtotal) if sale.subtotal else 0,
         "discount": float(sale.discount) if sale.discount else 0,
         "tax": float(sale.tax) if sale.tax else 0,

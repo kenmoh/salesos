@@ -184,7 +184,6 @@ async def get_cart(cart_id: str, ctx: TenantDep):
 @router.post(
     "/{cart_id}/clear",
     response_model=DataResponse[CartClearResponse],
-    dependencies=[Depends(require_permission("cart:delete"))],
 )
 async def clear_cart(cart_id: str, body: VoidItemRequest, ctx: TenantDep):
     try:
