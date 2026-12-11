@@ -7435,11 +7435,11 @@ async def checkout_cart(
             # the transaction fee from wallet or within the debt cap. This is
             # checked before the sale is persisted so a blocked sale costs
             # nothing.
-            from app.billing.fees import resolve_fee, check_fee_affordability, money
+            from app.billing.fees import check_sale_fee_affordability, money
 
             fee_base = money(subtotal) - money(discount_amount)
             if fee_base > 0:
-                _affordable, _reason = await check_fee_affordability(
+                _affordable, _reason = await check_sale_fee_affordability(
                     cart_session, tenant_uid, fee_base
                 )
                 if not _affordable:

@@ -145,6 +145,27 @@ async def check_fee_affordability(
     return False, "fee_balance_exceeded"
 
 
+async def check_sale_fee_affordability(
+    session: AsyncSession,
+    tenant_id: UUID,
+    fee_base: Decimal,
+    completed_at: datetime | None = None,
+) -> tuple[bool, str | None]:
+    """Check affordability using the tier fee for the sale amount."""
+    fee_base = money(fee_base)
+    if fee_base <= 0:
+        return True, None
+
+    resolution = await resolve_fee(session, tenant_id, fee_base, completed_at)
+    if not resolution:
+        return True, None
+
+    fee = money(resolution["fee"])
+    if fee <= 0:
+        return True, None
+    return await check_fee_affordability(session, tenant_id, fee)
+
+
 async def assert_billing_headroom(
     session: AsyncSession, tenant_id: UUID
 ) -> None:

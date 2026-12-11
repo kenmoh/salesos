@@ -167,6 +167,64 @@ async def apply_wallet_payment(
     return payment
 
 
+async def apply_wallet_debt_payment(
+    session: AsyncSession,
+    *,
+    subscription: MerchantSubscription,
+    wallet: TenantWallet,
+) -> Decimal:
+    """Use available wallet funds to reduce accrued transaction debt."""
+    debt = money(subscription.accrued_debt)
+    amount = min(debt, money(wallet.balance))
+    if amount <= 0:
+        return money(0)
+
+    wallet.balance = money(wallet.balance - amount)
+    subscription.accrued_debt = money(debt - amount)
+    session.add(
+        BillingFeeLedger(
+            tenant_id=subscription.tenant_id,
+            entry_type="payment",
+            amount=amount,
+            currency=wallet.currency,
+            description="Accrued transaction debt cleared by wallet auto debit",
+        )
+    )
+    session.add(
+        WalletTransaction(
+            tenant_id=subscription.tenant_id,
+            wallet_id=wallet.id,
+            entry_type="debt_clearance",
+            amount=amount,
+            description="Cleared accrued transaction debt by wallet auto debit",
+        )
+    )
+    await session.flush()
+    return amount
+
+
+async def apply_wallet_auto_debit(
+    session: AsyncSession,
+    *,
+    invoice: BillingInvoice,
+    subscription: MerchantSubscription,
+    wallet: TenantWallet,
+) -> tuple[BillingPayment | None, Decimal]:
+    """Pay the monthly invoice first, then reduce accrued transaction debt."""
+    invoice_payment = None
+    if invoice.amount_due > 0:
+        invoice_payment = await apply_wallet_payment(
+            session, invoice=invoice, wallet=wallet
+        )
+        if not invoice_payment:
+            return None, money(0)
+
+    debt_payment = await apply_wallet_debt_payment(
+        session, subscription=subscription, wallet=wallet
+    )
+    return invoice_payment, debt_payment
+
+
 async def credit_wallet(
     session: AsyncSession,
     *,

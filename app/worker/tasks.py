@@ -639,8 +639,10 @@ def task_generate_billing_invoices() -> dict:
     billing period has ended:
 
     1. Generates an invoice for the just-closed period (idempotent).
-    2. If auto-debit is enabled and the wallet covers the amount due, debits it.
-    3. Otherwise marks the subscription past-due and opens a 7-day grace window.
+    2. If auto-debit is enabled, pays the subscription invoice first, then uses
+       any remaining wallet balance to reduce accrued transaction debt.
+    3. If the wallet cannot cover the invoice, marks the subscription past-due
+       and opens a 7-day grace window.
     4. Advances the subscription to its next 30-day cycle, applying any staged
        plan change (no proration).
 
@@ -686,27 +688,39 @@ def task_generate_billing_invoices() -> dict:
                 invoice = await invoice_service.generate_invoice_for_period(session, period)
                 if invoice:
                     invoices += 1
-                    if sub.auto_debit_enabled and invoice.amount_due > 0:
+                    if sub.auto_debit_enabled:
                         wallet_result = await session.execute(
                             select(TenantWallet).where(
                                 TenantWallet.tenant_id == sub.tenant_id
                             )
                         )
                         wallet = wallet_result.scalar_one_or_none()
+                        invoice_due = invoice.amount_due
                         if wallet:
-                            payment = await invoice_service.apply_wallet_payment(
-                                session, invoice=invoice, wallet=wallet
+                            payment, debt_payment = (
+                                await invoice_service.apply_wallet_auto_debit(
+                                    session,
+                                    invoice=invoice,
+                                    subscription=sub,
+                                    wallet=wallet,
+                                )
                             )
                             if payment:
                                 debits += 1
-                            else:
+                            if debt_payment > 0:
+                                debits += 1
+                            if invoice_due > 0 and not payment:
                                 # Insufficient balance: past due + grace window.
                                 sub.status = "past_due"
-                                sub.grace_period_end = now + timedelta(days=sub_service.GRACE_DAYS)
-                        else:
+                                sub.grace_period_end = now + timedelta(
+                                    days=sub_service.GRACE_DAYS
+                                )
+                        elif invoice_due > 0:
                             # No wallet: past due + grace window.
                             sub.status = "past_due"
-                            sub.grace_period_end = now + timedelta(days=sub_service.GRACE_DAYS)
+                            sub.grace_period_end = now + timedelta(
+                                days=sub_service.GRACE_DAYS
+                            )
 
                 # Advance to the next 30-day cycle (applies staged plan change).
                 await sub_service.advance_period(session, sub)

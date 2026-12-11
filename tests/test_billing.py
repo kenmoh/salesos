@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, UTC
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -15,7 +16,11 @@ from app.billing.fees import (
     assert_billing_headroom,
     charge_document_fee,
 )
-from app.billing.invoices import credit_wallet, create_billing_settlement_link
+from app.billing.invoices import (
+    apply_wallet_auto_debit,
+    credit_wallet,
+    create_billing_settlement_link,
+)
 from app.billing.subscriptions import (
     change_plan,
     advance_period,
@@ -291,6 +296,43 @@ class TestRegisterBillableSaleIdempotency:
 
 
 class TestCheckFeeAffordability:
+    @pytest.mark.asyncio
+    async def test_sale_affordability_uses_resolved_tier_fee(self):
+        from app.billing.fees import check_sale_fee_affordability
+
+        tenant_id = uuid4()
+        plan = _plan(slug="pro")
+        sub = _sub(
+            tenant_id=tenant_id,
+            plan=plan,
+            accrued_debt=Decimal("0"),
+            debt_cap=Decimal("2000"),
+        )
+        version = SimpleNamespace(id=uuid4(), version_number=1)
+        tier = TransactionFeeTier(
+            id=uuid4(),
+            pricing_version_id=version.id,
+            plan_id=plan.id,
+            label="Standard",
+            minimum_amount=Decimal("0"),
+            maximum_amount=None,
+            fee_amount=Decimal("100.00"),
+            currency="NGN",
+            is_active=True,
+        )
+        wallet = SimpleNamespace(balance=Decimal("199.71"))
+        session = FakeSession(
+            responses=[sub, version, tier, sub, wallet],
+            plans_by_id={plan.id: plan},
+        )
+
+        ok, reason = await check_sale_fee_affordability(
+            session, tenant_id, Decimal("11000.00")
+        )
+
+        assert ok is True
+        assert reason is None
+
     @pytest.mark.asyncio
     async def test_wallet_covers_full_fee(self):
         tenant_id = uuid4()
@@ -585,7 +627,9 @@ class TestCreditWalletClearsDebt:
             tenant_id=tenant_id, plan=plan,
             accrued_debt=Decimal("0.00"), debt_cap=Decimal("2000"),
         )
-        wallet = SimpleNamespace(id=uuid4(), balance=Decimal("100.00"), currency="NGN")
+        wallet = SimpleNamespace(
+            id=uuid4(), balance=Decimal("100.00"), currency="NGN"
+        )
 
         session = FakeSession(responses=[wallet, sub], plans_by_id={plan.id: plan})
 
@@ -648,6 +692,89 @@ class TestCreateBillingSettlementLink:
                 tenant_id=tenant_id,
                 actor_id=str(uuid4()),
             )
+
+
+class TestWalletAutoDebit:
+    @pytest.mark.asyncio
+    async def test_pays_subscription_before_accrued_transaction_debt(self):
+        tenant_id = uuid4()
+        invoice = SimpleNamespace(
+            id=uuid4(),
+            tenant_id=tenant_id,
+            amount_due=Decimal("75.00"),
+            amount_paid=Decimal("0.00"),
+            invoice_number="INV-TEST",
+            status="issued",
+            paid_at=None,
+        )
+        subscription = SimpleNamespace(
+            tenant_id=tenant_id,
+            accrued_debt=Decimal("60.00"),
+        )
+        wallet = SimpleNamespace(id=uuid4(), balance=Decimal("100.00"), currency="NGN")
+        session = FakeSession()
+        session.flush = AsyncMock()
+
+        invoice_payment, debt_payment = await apply_wallet_auto_debit(
+            session,
+            invoice=invoice,
+            subscription=subscription,
+            wallet=wallet,
+        )
+
+        assert invoice_payment.amount == Decimal("75.00")
+        assert debt_payment == Decimal("25.00")
+        assert wallet.balance == Decimal("0.00")
+        assert invoice.amount_due == Decimal("0.00")
+        assert subscription.accrued_debt == Decimal("35.00")
+        assert any(
+            isinstance(entry, WalletTransaction)
+            and entry.entry_type == "invoice_debit"
+            and entry.amount == Decimal("75.00")
+            for entry in session.added
+        )
+        assert any(
+            isinstance(entry, WalletTransaction)
+            and entry.entry_type == "debt_clearance"
+            and entry.amount == Decimal("25.00")
+            for entry in session.added
+        )
+
+    @pytest.mark.asyncio
+    async def test_does_not_pay_transaction_debt_before_uncovered_invoice(self):
+        tenant_id = uuid4()
+        invoice = SimpleNamespace(
+            id=uuid4(),
+            tenant_id=tenant_id,
+            amount_due=Decimal("75.00"),
+            amount_paid=Decimal("0.00"),
+            invoice_number="INV-TEST",
+            status="issued",
+            paid_at=None,
+        )
+        subscription = SimpleNamespace(
+            tenant_id=tenant_id,
+            accrued_debt=Decimal("20.00"),
+        )
+        wallet = SimpleNamespace(
+            id=uuid4(), balance=Decimal("50.00"), currency="NGN"
+        )
+        session = FakeSession()
+        session.flush = AsyncMock()
+
+        invoice_payment, debt_payment = await apply_wallet_auto_debit(
+            session,
+            invoice=invoice,
+            subscription=subscription,
+            wallet=wallet,
+        )
+
+        assert invoice_payment is None
+        assert debt_payment == Decimal("0.00")
+        assert wallet.balance == Decimal("50.00")
+        assert invoice.amount_due == Decimal("75.00")
+        assert subscription.accrued_debt == Decimal("20.00")
+        assert session.added == []
 
 
 class TestChargeDocumentFee:
