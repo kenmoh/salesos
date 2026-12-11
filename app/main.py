@@ -262,7 +262,7 @@ def create_app() -> FastAPI:
 
 app = create_app()
 
-logfire.configure()
+logfire.configure(service_name="salesos")
 logfire.instrument_system_metrics()
 logfire.instrument_fastapi(app)
 
