@@ -2667,7 +2667,7 @@ def _make_platform_app():
 def _make_platform_token_data():
     from app.core.platform_deps import PlatformUserData
 
-    return PlatformUserData(
+    user = PlatformUserData(
         {
             "sub": str(uuid4()),
             "bid": "platform",
@@ -2678,6 +2678,8 @@ def _make_platform_token_data():
             "type": "access",
         }
     )
+    user.set_access(["super_admin"], [])
+    return user
 
 
 def _make_platform_session():

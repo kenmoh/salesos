@@ -23,14 +23,15 @@ sends trip SQLAlchemy's statement cache, so /reports/profit-loss had
 always raised and the screen silently hid the section.
 """
 
+import json
 from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import delete, insert, select, text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.accounting.models import Journal, JournalEntry
+from app.accounting.models import ChartOfAccount, Journal, JournalEntry
 from app.catalog.models import Product
 from app.common.analytics import (
     cashier_performance,
@@ -76,6 +77,7 @@ async def _cleanup(engine, tenant_id) -> None:
         await conn.execute(delete(Product).where(Product.tenant_id == tenant_id))
         await conn.execute(delete(JournalEntry).where(JournalEntry.tenant_id == tenant_id))
         await conn.execute(delete(Journal).where(Journal.tenant_id == tenant_id))
+        await conn.execute(delete(ChartOfAccount).where(ChartOfAccount.tenant_id == tenant_id))
     await _refresh(engine, *VIEWS)
 
 
@@ -373,10 +375,14 @@ class TestProfitLossEndToEnd:
         store_a, store_b = uuid4(), uuid4()
         cashier = uuid4()
         product = uuid4()
+        cash_account = uuid4()
+        expense_account = uuid4()
         now = datetime.now(UTC)
 
+        conn = await engine.connect()
+        outer_transaction = await conn.begin()
         try:
-            async with engine.begin() as conn:
+            async with conn.begin_nested():
                 await conn.execute(
                     insert(Store),
                     [
@@ -394,6 +400,27 @@ class TestProfitLossEndToEnd:
                         "cost_price": 10,
                         "selling_price": 50,
                     },
+                )
+                await conn.execute(
+                    insert(ChartOfAccount),
+                    [
+                        {
+                            "id": cash_account,
+                            "tenant_id": tenant,
+                            "code": "1000",
+                            "name": "Cash",
+                            "account_type": "asset",
+                            "status": "active",
+                        },
+                        {
+                            "id": expense_account,
+                            "tenant_id": tenant,
+                            "code": "5000",
+                            "name": "Rent Expense",
+                            "account_type": "expense",
+                            "status": "active",
+                        },
+                    ],
                 )
                 completed, voided = uuid4(), uuid4()
                 await conn.execute(
@@ -456,37 +483,46 @@ class TestProfitLossEndToEnd:
                         },
                     ],
                 )
-                journal = uuid4()
                 await conn.execute(
-                    insert(Journal),
+                    text(
+                        """
+                        SELECT fn_post_journal(
+                            :tenant_id, NULL, :description, CAST(:entries AS jsonb),
+                            NULL, NULL, NULL, :accounting_date
+                        )
+                        """
+                    ),
                     {
-                        "id": journal,
                         "tenant_id": tenant,
-                        "journal_number": f"JRN-{uuid4().hex[:8]}",
                         "description": "PL rent",
-                        "status": "posted",
-                        "posted_at": now,
+                        "entries": json.dumps(
+                            [
+                                {
+                                    "account_id": str(expense_account),
+                                    "debit": 30,
+                                    "credit": 0,
+                                    "description": "Rent expense",
+                                },
+                                {
+                                    "account_id": str(cash_account),
+                                    "debit": 0,
+                                    "credit": 30,
+                                    "description": "Rent expense paid",
+                                },
+                            ]
+                        ),
+                        "accounting_date": now.date(),
                     },
                 )
-                await conn.execute(
-                    insert(JournalEntry),
-                    {
-                        "id": uuid4(),
-                        "journal_id": journal,
-                        "tenant_id": tenant,
-                        "account_id": uuid4(),
-                        "account_code": "5000",
-                        "debit": 30,
-                        "credit": 0,
-                        "type": "expense",
-                        "status": "posted",
-                        "posted_at": now,
-                        "amount": 30,
-                    },
-                )
-            await _refresh(engine, *VIEWS)
+            for view in VIEWS:
+                await conn.execute(text(f"REFRESH MATERIALIZED VIEW {view}"))
 
-            async with engine.connect() as session:
+            session_factory = async_sessionmaker(
+                bind=conn,
+                expire_on_commit=False,
+                join_transaction_mode="create_savepoint",
+            )
+            async with session_factory() as session:
                 pl = await profit_loss(
                     session=session,
                     tenant_id=str(tenant),
@@ -532,5 +568,6 @@ class TestProfitLossEndToEnd:
                 assert other_pl["totals"]["expenses"] == 30.0
                 assert other_pl["totals"]["net_profit"] == -30.0
         finally:
-            await _cleanup(engine, tenant)
+            await outer_transaction.rollback()
+            await conn.close()
             await engine.dispose()

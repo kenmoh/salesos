@@ -9640,6 +9640,14 @@ async def create_document(
         for write in outbox:
             session.add(write.to_model())
 
+        from app.platform.fee_calculator import book_document_fee
+
+        await book_document_fee(
+            session,
+            tenant_id=tenant,
+            document_id=doc_model.id,
+        )
+
         await session.commit()
 
     return result.model_dump(mode="json")

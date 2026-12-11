@@ -130,16 +130,14 @@ class TestFeeOnDocuments:
             ),
             patch.object(bridge, "_get_sdb") as sdb,
             patch(
-                "app.platform.fee_calculator.get_pending_fee_balance",
-                AsyncMock(return_value=0.0),
+                "app.billing.fees.assert_billing_headroom", AsyncMock()
             ),
             patch(
-                "app.platform.fee_calculator.get_max_pending_balance",
-                AsyncMock(return_value=1000.0),
+                "app.billing.limits.count_tenant_documents",
+                AsyncMock(return_value=0),
             ),
             patch(
-                "app.platform.fee_calculator.get_document_fee",
-                AsyncMock(return_value=200.0),
+                "app.billing.limits.enforce_limit", AsyncMock()
             ),
             patch(
                 "app.platform.fee_calculator.book_document_fee",
@@ -192,12 +190,14 @@ class TestFeeOnDocuments:
             ),
             patch.object(bridge, "_get_sdb") as sdb,
             patch(
-                "app.platform.fee_calculator.get_pending_fee_balance",
-                AsyncMock(return_value=0.0),
+                "app.billing.fees.assert_billing_headroom", AsyncMock()
             ),
             patch(
-                "app.platform.fee_calculator.get_max_pending_balance",
-                AsyncMock(return_value=1000.0),
+                "app.billing.limits.count_tenant_documents",
+                AsyncMock(return_value=0),
+            ),
+            patch(
+                "app.billing.limits.enforce_limit", AsyncMock()
             ),
             patch(
                 "app.platform.fee_calculator.book_document_fee",
