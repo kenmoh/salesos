@@ -24,6 +24,11 @@ class PlanBase(BaseModel):
 class PlanOut(PlanBase):
     model_config = ConfigDict(from_attributes=True)
 
+    # Money is emitted as a JSON number (not a Decimal string) so clients can
+    # format and do arithmetic on it directly.
+    monthly_price: float
+    annual_discount_pct: float = 17.0
+
     id: UUID
     created_at: datetime
     updated_at: datetime
@@ -114,6 +119,11 @@ class FeeTierBase(BaseModel):
 
 class FeeTierOut(FeeTierBase):
     model_config = ConfigDict(from_attributes=True)
+
+    # Emitted as JSON numbers (see PlanOut) so clients can format them.
+    minimum_amount: float
+    maximum_amount: Optional[float] = None
+    fee_amount: float
 
     id: UUID
     pricing_version_id: UUID
