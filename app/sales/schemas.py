@@ -29,6 +29,7 @@ class SaleCreateCommand(BaseModel):
     discount: Decimal = Decimal("0")
     notes: str | None = None
     correlation_id: str | None = None
+    stock_already_deducted: bool = False
 
 
 class SaleResult(BaseModel):

@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -15,6 +16,50 @@ from .models import (
     TransferRequest,
 )
 from app.stores.repository import list_stores
+
+
+async def decrement_stock_balance(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    store_id: UUID,
+    product_id: UUID,
+    qty: Decimal,
+) -> Decimal | None:
+    """Atomically decrement a balance when unreserved stock covers the sale.
+
+    Returns ``None`` after a successful update, or the current available
+    quantity when the guarded update could not be applied.
+    """
+    requested_qty = Decimal(str(qty))
+    result = await session.execute(
+        sa.update(StockBalance)
+        .where(
+            StockBalance.tenant_id == tenant_id,
+            StockBalance.store_id == store_id,
+            StockBalance.product_id == product_id,
+            StockBalance.qty - StockBalance.reserved_qty >= requested_qty,
+        )
+        .values(
+            qty=StockBalance.qty - requested_qty,
+            updated_at=datetime.now(UTC),
+        )
+        .returning(StockBalance.id)
+    )
+    if result.scalar_one_or_none() is not None:
+        return None
+
+    balance_result = await session.execute(
+        select(StockBalance.qty, StockBalance.reserved_qty).where(
+            StockBalance.tenant_id == tenant_id,
+            StockBalance.store_id == store_id,
+            StockBalance.product_id == product_id,
+        )
+    )
+    balance = balance_result.one_or_none()
+    if balance is None:
+        return Decimal("0")
+    return Decimal(str(balance.qty)) - Decimal(str(balance.reserved_qty))
 
 
 async def get_stock_balance(

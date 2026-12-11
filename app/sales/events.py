@@ -34,6 +34,7 @@ def sale_created_event(
     cashier_id: UUID,
     item_count: int,
     correlation_id: str | None = None,
+    stock_already_deducted: bool = False,
 ) -> EventEnvelope:
     """Create a sale created event.
 
@@ -46,6 +47,7 @@ def sale_created_event(
         cashier_id: User who created the sale.
         item_count: Number of items in the sale.
         correlation_id: Optional correlation ID for tracing.
+        stock_already_deducted: Whether checkout already updated inventory.
 
     Returns:
         EventEnvelope for the sale created event.
@@ -62,6 +64,7 @@ def sale_created_event(
             "total": total,
             "cashier_id": str(cashier_id),
             "item_count": item_count,
+            "stock_already_deducted": stock_already_deducted,
         },
     )
 

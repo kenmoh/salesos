@@ -138,6 +138,29 @@ class TestCheckoutFlow:
         assert len(journal_outbox) == 1
         assert journal_outbox[0].event.event_type == "accounting.journal_posted"
 
+    def test_sale_created_event_marks_checkout_stock_as_already_deducted(self):
+        from app.sales.schemas import SaleCreateCommand, SaleItemLine
+        from app.sales.service import plan_sale_creation
+
+        _, _, _, outbox = plan_sale_creation(
+            SaleCreateCommand(
+                tenant_id=uuid4(),
+                cashier_id=uuid4(),
+                store_id=uuid4(),
+                items=[
+                    SaleItemLine(
+                        product_id=uuid4(),
+                        product_name="Big biro",
+                        qty=Decimal("2"),
+                        unit_price=Decimal("50"),
+                    )
+                ],
+                stock_already_deducted=True,
+            )
+        )
+
+        assert outbox[0].event.payload["stock_already_deducted"] is True
+
     def test_stock_reservation_and_commit(self):
         tenant_id = uuid4()
         product_id = uuid4()

@@ -19,10 +19,10 @@ from app.common.events.envelope import EventEnvelope
 
 
 async def handle_sale_created(envelope: EventEnvelope, session: AsyncSession) -> None:
-    """Handle sale created event by reserving stock.
+    """Handle sale created event by reserving stock when needed.
 
-    For each item in the sale, reserves the requested quantity from
-    available stock. If successful, checks for low stock conditions.
+    Reserves each item's quantity unless checkout already deducted it, then
+    checks the store balance for low stock conditions.
 
     Args:
         envelope: Event envelope with sale details in payload.
@@ -54,14 +54,14 @@ async def handle_sale_created(envelope: EventEnvelope, session: AsyncSession) ->
         balance = None
         if store_id:
             balance = next((b for b in balances if str(b.store_id) == store_id), None)
-        if balance is None:
+        else:
             balance = balances[0] if balances else None
         if not balance:
             continue
 
         item_qty = item.qty if isinstance(item.qty, Decimal) else Decimal(str(item.qty))
         available = balance.qty - balance.reserved_qty
-        if available >= item_qty:
+        if not envelope.payload.get("stock_already_deducted") and available >= item_qty:
             reservation = StockReservation(
                 id=uuid4(),
                 tenant_id=UUID(tenant_id),

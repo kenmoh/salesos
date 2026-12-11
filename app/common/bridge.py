@@ -147,51 +147,59 @@ async def _refresh_analytics_views():
 
 
 async def _deduct_stock_for_sale(
+    session: AsyncSession,
     business_id: str,
     store_id: str | None,
     sale_items: list,
 ):
-    """Deduct stock for each item in a completed sale.
-
-    Iterates through sale items, fetches the current stock balance for
-    each product in the store, and decrements the quantity. Creates
-    stock movement records for audit trail.
-    """
+    """Atomically deduct aggregated sale quantities in the sale transaction."""
     if not store_id:
         return
 
-    from app.inventory.models import StockBalance
-    from app.inventory.repository import get_stock_balance, upsert_stock_balance
+    from app.inventory.repository import decrement_stock_balance
 
-    sdb_inv = _get_sdb("inventory")
-    async with sdb_inv.session() as session:
-        for si in sale_items:
-            product_id = si.product_id if hasattr(si, "product_id") else UUID(str(si.get("product_id", "")))
-            qty = float(si.qty) if hasattr(si, "qty") else float(si.get("qty", 0))
-            if not product_id or qty <= 0:
-                continue
+    quantities: dict[UUID, tuple[Decimal, str]] = {}
+    for item in sale_items:
+        raw_product_id = (
+            item.product_id
+            if hasattr(item, "product_id")
+            else item.get("product_id")
+        )
+        if not raw_product_id:
+            continue
+        product_id = (
+            raw_product_id
+            if isinstance(raw_product_id, UUID)
+            else UUID(str(raw_product_id))
+        )
+        qty = Decimal(
+            str(item.qty if hasattr(item, "qty") else item.get("qty", 0))
+        )
+        if qty <= 0:
+            continue
+        product_name = (
+            item.product_name
+            if hasattr(item, "product_name")
+            else item.get("product_name", "product")
+        )
+        previous_qty, previous_name = quantities.get(
+            product_id, (Decimal("0"), product_name)
+        )
+        quantities[product_id] = (previous_qty + qty, previous_name)
 
-            current = await get_stock_balance(session, product_id, UUID(store_id))
-            if current:
-                new_qty = float(current.qty) - qty
-                current.qty = Decimal(str(max(new_qty, 0)))
-                await session.flush()
-            else:
-                balance = StockBalance(
-                    tenant_id=UUID(business_id),
-                    product_id=product_id,
-                    store_id=UUID(store_id),
-                    qty=Decimal(str(max(-qty, 0))),
-                    reserved_qty=Decimal("0"),
-                    unit_cost=Decimal("0"),
-                )
-                session.add(balance)
-                await session.flush()
-
-        await session.commit()
-
-    await cache.delete_pattern(f"sf:cache:store_products:list:{business_id}:{store_id}*")
-    await scope_bump(business_id, store_id, (CATALOG,))
+    for product_id in sorted(quantities, key=str):
+        qty, product_name = quantities[product_id]
+        available = await decrement_stock_balance(
+            session,
+            tenant_id=UUID(business_id),
+            store_id=UUID(store_id),
+            product_id=product_id,
+            qty=qty,
+        )
+        if available is not None:
+            raise ValueError(
+                f"insufficient_stock:{product_name}:available_{available}"
+            )
 
 
 async def _record_movement(
@@ -7279,12 +7287,13 @@ async def checkout_cart(
                     cat_session, tenant_uid, [p.id for p in products]
                 )
 
-            # Resolve prices from store_products if store_id is on the cart.
+            # Resolve prices from store_products at the checkout store.
             # Single inventory pass for the store's product overrides instead
             # of N+1 per-product sessions.
             store_product_map = {}
             cart_store_id = getattr(cart, "store_id", None)
-            if cart_store_id:
+            checkout_store_id = UUID(store_id) if store_id else cart_store_id
+            if checkout_store_id:
                 from sqlalchemy import select as sa_select
 
                 from app.stores.models import StoreProduct
@@ -7293,7 +7302,7 @@ async def checkout_cart(
                 async with sdb_inv.session() as inv_session:
                     sp_result = await inv_session.execute(
                         sa_select(StoreProduct).where(
-                            StoreProduct.store_id == UUID(str(cart_store_id)),
+                            StoreProduct.store_id == checkout_store_id,
                             StoreProduct.product_id.in_([p.id for p in products]),
                         )
                     )
@@ -7320,7 +7329,7 @@ async def checkout_cart(
                     sp.name if sp else product_map[i.product_public_id].name,
                     Decimal(str(price)),
                     i.qty,
-                    str(cart_store_id) if cart_store_id else None,
+                    str(checkout_store_id) if checkout_store_id else None,
                     i.extra or Decimal("0"),
                 ))
 
@@ -7403,35 +7412,13 @@ async def checkout_cart(
             sale_command = SaleCreateCommand(
                 tenant_id=tenant_uid,
                 cashier_id=actor_uid or cart_uid,
-                store_id=UUID(store_id) if store_id else (UUID(str(cart_store_id)) if cart_store_id else UUID(cart_id)),
+                store_id=checkout_store_id or UUID(cart_id),
                 items=sale_items,
                 customer_name=customer_name or cart.customer_name,
                 customer_phone=customer_phone or cart.customer_phone,
                 discount=discount_amount,
+                stock_already_deducted=checkout_store_id is not None,
             )
-
-            # Validate stock levels before creating the sale (single batched query)
-            if cart_store_id:
-                from sqlalchemy import select as sa_select
-
-                from app.inventory.models import StockBalance
-
-                sdb_inv_check = _get_sdb("inventory")
-                async with sdb_inv_check.session() as inv_check_session:
-                    bal_result = await inv_check_session.execute(
-                        sa_select(StockBalance).where(
-                            StockBalance.store_id == UUID(str(cart_store_id)),
-                            StockBalance.product_id.in_([si.product_id for si in sale_items]),
-                        )
-                    )
-                    balances = {b.product_id: b for b in bal_result.scalars().all()}
-                    for si in sale_items:
-                        balance = balances.get(si.product_id)
-                        available = float(balance.qty) - float(balance.reserved_qty) if balance else 0
-                        if float(si.qty) > available:
-                            raise ValueError(
-                                f"insufficient_stock:{si.product_name}:available_{available}"
-                            )
 
             # ── Single write transaction: sale, stock, journal, cart finalize ──
             # These used to be four separate transactions (sales, stock, journal,
@@ -7442,6 +7429,7 @@ async def checkout_cart(
             # Record which cart this sale was checked out from, so payment
             # completion can mark the cart as checked out.
             sale_model.cart_id = cart_uid
+            deduct_store_id = str(checkout_store_id) if checkout_store_id else None
 
             # ── Billing headroom: refuse the sale if the tenant cannot cover
             # the transaction fee from wallet or within the debt cap. This is
@@ -7457,35 +7445,19 @@ async def checkout_cart(
                 if not _affordable:
                     raise ValueError("fee_balance_exceeded")
 
+            if deduct_store_id:
+                await _deduct_stock_for_sale(
+                    cart_session,
+                    business_id=tenant_id,
+                    store_id=deduct_store_id,
+                    sale_items=sale_items,
+                )
+
             await repo_create_sale(cart_session, sale_model)
             await create_sale_items(cart_session, sale_item_models)
             await record_tips_for_sale(cart_session, sale_model, sale_item_models)
             for write in sale_outbox:
                 cart_session.add(write.to_model())
-
-            # Deduct stock inline (same transaction)
-            deduct_store_id = str(cart_store_id) if cart_store_id else store_id
-            if deduct_store_id:
-                from app.inventory.models import StockBalance
-                from app.inventory.repository import get_stock_balance as _get_stock_balance
-
-                for si in sale_items:
-                    current = await _get_stock_balance(
-                        cart_session, si.product_id, UUID(deduct_store_id)
-                    )
-                    if current:
-                        current.qty = Decimal(str(max(float(current.qty) - float(si.qty), 0)))
-                    else:
-                        cart_session.add(
-                            StockBalance(
-                                tenant_id=tenant_uid,
-                                product_id=si.product_id,
-                                store_id=UUID(deduct_store_id),
-                                qty=Decimal("0"),
-                                reserved_qty=Decimal("0"),
-                                unit_cost=Decimal("0"),
-                            )
-                        )
 
             # Auto-journal: create accounting entries for the sale
             from app.accounting.service import plan_sale_journal
@@ -7695,6 +7667,7 @@ async def checkout_cart(
             customer_name=cart.customer_name,
             customer_phone=cart.customer_phone,
             discount=discount_amount,
+            stock_already_deducted=True,
         )
 
     from app.sales.service import plan_sale_creation
@@ -7709,15 +7682,19 @@ async def checkout_cart(
         await record_tips_for_sale(sales_session, sale_model, sale_item_models)
         for write in outbox:
             sales_session.add(write.to_model())
+        legacy_store_id = str(sale_command.store_id)
+        await _deduct_stock_for_sale(
+            sales_session,
+            business_id=tenant_id,
+            store_id=legacy_store_id,
+            sale_items=sale_items,
+        )
         await sales_session.commit()
 
-    # Deduct stock for sold items
-    legacy_store_id = str(getattr(cart, "store_id", None) or cart_id)
-    await _deduct_stock_for_sale(
-        business_id=tenant_id,
-        store_id=legacy_store_id,
-        sale_items=sale_items,
+    await cache.delete_pattern(
+        f"sf:cache:store_products:list:{tenant_id}:{legacy_store_id}*"
     )
+    await scope_bump(tenant_id, legacy_store_id, (CATALOG,))
 
     # Auto-journal: create accounting entries for the sale
     from app.accounting.service import plan_sale_journal

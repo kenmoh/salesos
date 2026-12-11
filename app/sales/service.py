@@ -96,6 +96,7 @@ def plan_sale_creation(
         cashier_id=command.cashier_id,
         item_count=len(items),
         correlation_id=command.correlation_id,
+        stock_already_deducted=command.stock_already_deducted,
     )
 
     result = SaleResult(

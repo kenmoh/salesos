@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, Numeric, String, Text
+from sqlalchemy import DateTime, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -48,6 +48,14 @@ class TransferRequest(StoreFlowBase):
 
 class StockBalance(StoreFlowBase):
     __tablename__ = "stock_balances"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "store_id",
+            "product_id",
+            name="uq_stock_balance_tenant_store_product",
+        ),
+    )
 
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
