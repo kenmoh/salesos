@@ -1,6 +1,8 @@
 import json
+import logging
 import secrets
 from datetime import UTC, datetime, timedelta
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import Request
@@ -33,6 +35,10 @@ from app.core.security import (
 )
 from app.identity.models import User, Role, UserRole, Permission, RolePermission, AuthAuditLog
 from app.identity.repository import log_auth_event
+from app.notifications.service import send_email
+from app.notifications.templates import render_password_reset_email
+
+logger = logging.getLogger("storeflow.auth")
 
 
 class AuthError(Exception):
@@ -72,7 +78,10 @@ def _ip(req: Request) -> str:
 
 
 async def _get_user_by_email(session, email: str) -> dict | None:
-    result = await session.execute(select(User).where(User.email == email))
+    # A soft deleted account never answers a sign in or a password reset.
+    result = await session.execute(
+        select(User).where(User.email == email, User.status != "deleted")
+    )
     user = result.scalar_one_or_none()
     if not user:
         return None
@@ -311,11 +320,21 @@ async def forgot_password(*, session, email, req):
     user = await _get_user_by_email(session, email)
     if not user:
         return
+    from sqlalchemy import delete
+
     from app.identity.models import PasswordResetToken
 
+    user_id = UUID(user["user_id"])
+
+    # One live token per account: a new request retires the previous links.
+    await session.execute(
+        delete(PasswordResetToken).where(PasswordResetToken.user_id == user_id)
+    )
+
+    reset_token = generate_reset_token()
     token = PasswordResetToken(
-        user_id=UUID(user["user_id"]),
-        token_hash=hash_token(generate_reset_token()),
+        user_id=user_id,
+        token_hash=hash_token(reset_token),
         expires_at=datetime.now(UTC) + timedelta(hours=2),
         ip_address=_ip(req),
     )
@@ -331,6 +350,25 @@ async def forgot_password(*, session, email, req):
             user_agent=req.headers.get("user-agent", ""),
         ),
     )
+
+    reset_url = (
+        f"{settings.web_app_url.rstrip('/')}/auth"
+        f"?mode=reset&token={quote(reset_token, safe='')}"
+    )
+    try:
+        sent = await send_email(
+            to=user["email"],
+            subject="Reset your StoreFlow password",
+            html_body=render_password_reset_email(reset_url, reset_token),
+        )
+        if not sent:
+            logger.error(
+                "Password reset email was not sent for user %s "
+                "(check RESEND_API_KEY / RESEND_FROM_EMAIL)",
+                user["user_id"],
+            )
+    except Exception:
+        logger.exception("Password reset email failed for user %s", user["user_id"])
 
 
 async def complete_reset(*, session, token, new_pw, req):
@@ -353,6 +391,9 @@ async def complete_reset(*, session, token, new_pw, req):
     await session.delete(prt)
     await session.flush()
     await bust_perms(str(user.id))
+    # A reset means "this password is compromised": every session opened
+    # with the old password has to go.
+    await revoke_all_sessions(str(user.id))
     await log_auth_event(
         session,
         AuthAuditLog(
@@ -400,7 +441,9 @@ async def create_employee(
     from app.core.security import hash_password as hp
     from app.identity.models import User as IdUser
 
-    existing = await session.execute(select(IdUser).where(IdUser.email == email))
+    existing = await session.execute(
+        select(IdUser).where(IdUser.email == email, IdUser.status != "deleted")
+    )
     if existing.scalar_one_or_none():
         raise AuthError("A user with this email already exists", "duplicate_email")
 

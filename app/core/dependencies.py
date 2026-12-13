@@ -12,7 +12,13 @@ from app.core.redis_client import cache_get, cache_set
 from app.core.security import decode_access_token, is_token_blacklisted
 from app.common.db.session import clear_rls_context, set_rls_context
 from app.common.db.engine import set_current_tenant, reset_current_tenant
-from app.identity.constants import OWNER_RANK, ROLE_RANKS, UNKNOWN_ROLE_RANK
+from app.identity.constants import (
+    DELETED_USER_STATUS,
+    OWNER_RANK,
+    ROLE_RANKS,
+    UNKNOWN_ROLE_RANK,
+    USER_STATUS_CACHE_PREFIX,
+)
 from app.identity.models import Role, UserRole
 
 bearer = HTTPBearer(auto_error=False)
@@ -54,6 +60,52 @@ async def assert_tenant_active(business_id: str | None) -> None:
                 "message": (
                     "This business account is currently suspended. "
                     "Contact support to have it reactivated."
+                ),
+            },
+        )
+
+
+async def assert_user_not_deleted(user_id: str | None) -> None:
+    """Reject requests from an employee who has been removed.
+
+    A soft deleted account keeps its row and its history, but it must lose
+    access at once, including through a token that was already issued. The
+    account status is cached in Redis for five minutes and the key is busted
+    the moment the status changes, so the guard costs one cache read on the
+    hot path and one short database read on a miss.
+    """
+    if not user_id:
+        return
+
+    key = f"{USER_STATUS_CACHE_PREFIX}{user_id}"
+    account_status = await cache_get(key)
+    if account_status is None:
+        from app.identity.models import User
+
+        factory = _get_session_factory()
+        for attempt in range(2):
+            try:
+                async with factory() as s:
+                    account_status = await s.scalar(
+                        select(User.status).where(User.id == UUID(user_id))
+                    )
+                break
+            except DBAPIError as exc:
+                if attempt == 1 or not exc.connection_invalidated:
+                    raise
+                # A stale pooled connection was killed server side. The read
+                # has no side effects, so one retry on a fresh checkout.
+        account_status = account_status or "unknown"
+        await cache_set(key, account_status, 300)
+
+    if account_status == DELETED_USER_STATUS:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            {
+                "code": "account_deleted",
+                "message": (
+                    "This account has been removed. "
+                    "Ask your administrator to restore it."
                 ),
             },
         )
@@ -239,6 +291,7 @@ async def get_tenant_context(
     request.state.user_id = user.user_id
     request.state.business_id = user.business_id
     await assert_tenant_active(user.business_id)
+    await assert_user_not_deleted(user.user_id)
     tokens = set_current_tenant(user.user_id, user.business_id, user.role)
     try:
         yield TenantContext(user)
@@ -267,6 +320,7 @@ async def get_tenant_db_context(
     request.state.user_id = user.user_id
     request.state.business_id = user.business_id
     await assert_tenant_active(user.business_id)
+    await assert_user_not_deleted(user.user_id)
     tokens = set_current_tenant(user.user_id, user.business_id, user.role)
     try:
         factory = _get_session_factory()

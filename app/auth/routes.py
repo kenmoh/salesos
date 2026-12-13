@@ -296,7 +296,12 @@ async def reset_password(
     pw_ok = await auth_service.complete_reset(
         session=session, token=payload.token, new_pw=payload.new_password, req=request
     )
-    return ok({"success": pw_ok}, message="Password reset" if pw_ok else "Invalid reset token")
+    if not pw_ok:
+        raise HTTPException(
+            status_code=400,
+            detail="This reset link is invalid or has expired. Request a new one.",
+        )
+    return ok(None, message="Password reset")
 
 
 @router.post(
@@ -566,20 +571,29 @@ async def create_employee(payload: CreateEmployeeRequest, request: Request, ctx:
     response_model=DataResponse[list[EmployeeListItem]],
     dependencies=[Depends(require_permission("employees:read"))],
 )
-async def employees(ctx: DbTenantDep):
+async def employees(ctx: DbTenantDep, include_deleted: bool = False):
     from sqlalchemy import text
 
+    # A deleted employee keeps its row and its history, but the live list must
+    # never show one. The deleted tab asks for them by name.
+    status_filter = ""
+    if include_deleted:
+        status_filter = "AND u.status = 'deleted'"
+    else:
+        status_filter = "AND u.status <> 'deleted'"
+
     result = await ctx.session.execute(
-        text("""
+        text(f"""
             SELECT u.id, u.email, u.full_name, u.phone, u.status,
                    u.last_login_at, u.created_at, u.store_id,
                    u.last_device_type, u.last_browser, u.last_seen_at,
-                   u.last_ip_address,
+                   u.last_ip_address, u.deleted_at,
                    STRING_AGG(r.name, ',') AS role
             FROM users u
             LEFT JOIN user_roles ur ON ur.user_id = u.id
             LEFT JOIN roles r ON r.id = ur.role_id
             WHERE u.tenant_id = :bid
+            {status_filter}
             GROUP BY u.id
             ORDER BY u.created_at DESC
         """),
@@ -608,6 +622,8 @@ async def employees(ctx: DbTenantDep):
                 "last_ip_address": r["last_ip_address"],
                 "created_at": r["created_at"].isoformat() if r["created_at"] else None,
                 "store_id": str(r["store_id"]) if r["store_id"] else None,
+                "deleted": r["status"] == "deleted",
+                "deleted_at": r["deleted_at"].isoformat() if r["deleted_at"] else None,
             }
             for r in rows
         ]
@@ -628,20 +644,22 @@ async def update_role(payload: UpdateRoleRequest, ctx: TenantDep):
 
 @router.patch(
     "/employees/{user_id}",
-    response_model=DataMessageResponse[SuccessResponse],
+    response_model=DataResponse[EmployeeCreated],
     dependencies=[Depends(require_permission("employees:update"))],
 )
 async def update_employee(user_id: str, payload: UpdateEmployeeRequest, ctx: DbTenantDep):
-    result = await auth_service.update_employee(
-        session=ctx.session,
-        business_id=ctx.user.business_id,
-        user_id=user_id,
-        full_name=payload.full_name,
-        phone=payload.phone,
-        email=payload.email,
-        store_id=str(payload.store_id) if payload.store_id else None,
-        roles=payload.roles,
-    )
+    updates = payload.model_dump(exclude_unset=True)
+    if updates.get("store_id") is not None:
+        updates["store_id"] = str(updates["store_id"])
+    try:
+        result = await auth_service.update_employee(
+            session=ctx.session,
+            business_id=ctx.user.business_id,
+            user_id=user_id,
+            **updates,
+        )
+    except auth_service.AuthError as exc:
+        raise HTTPException(status_code=400, detail=exc.message)
     return ok(result, message="Employee updated")
 
 
@@ -651,12 +669,37 @@ async def update_employee(user_id: str, payload: UpdateEmployeeRequest, ctx: DbT
     dependencies=[Depends(require_permission("employees:delete"))],
 )
 async def delete_employee(user_id: str, ctx: DbTenantDep):
-    result = await auth_service.delete_employee(
-        session=ctx.session,
-        business_id=ctx.user.business_id,
-        user_id=user_id,
-    )
+    try:
+        result = await auth_service.delete_employee(
+            session=ctx.session,
+            business_id=ctx.user.business_id,
+            user_id=user_id,
+            actor_id=ctx.user.user_id,
+        )
+    except auth_service.AuthError as exc:
+        raise HTTPException(status_code=400, detail=exc.message)
     return ok(result, message="Employee deleted")
+
+
+@router.post(
+    "/employees/{user_id}/restore",
+    response_model=DataResponse[EmployeeListItem],
+    dependencies=[Depends(require_permission("employees:delete"))],
+)
+async def restore_employee(user_id: str, ctx: DbTenantDep):
+    try:
+        result = await auth_service.restore_employee(
+            session=ctx.session,
+            business_id=ctx.user.business_id,
+            user_id=user_id,
+            actor_id=ctx.user.user_id,
+        )
+    except auth_service.AuthError as exc:
+        # The one refusal that is a genuine conflict rather than a bad
+        # request: another live employee already holds the address.
+        status_code = 409 if exc.code == "email_taken" else 400
+        raise HTTPException(status_code=status_code, detail=exc.message)
+    return ok(result, message="Employee restored")
 
 
 @router.patch(
@@ -665,12 +708,15 @@ async def delete_employee(user_id: str, ctx: DbTenantDep):
     dependencies=[Depends(require_permission("employees:update"))],
 )
 async def set_employee_status(user_id: str, payload: EmployeeStatusRequest, ctx: DbTenantDep):
-    result = await auth_service.set_employee_status(
-        session=ctx.session,
-        business_id=ctx.user.business_id,
-        user_id=user_id,
-        status=payload.status,
-    )
+    try:
+        result = await auth_service.set_employee_status(
+            session=ctx.session,
+            business_id=ctx.user.business_id,
+            user_id=user_id,
+            status=payload.status,
+        )
+    except auth_service.AuthError as exc:
+        raise HTTPException(status_code=400, detail=exc.message)
     return ok(result, message=f"Employee {payload.status}")
 
 

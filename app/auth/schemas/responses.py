@@ -163,6 +163,10 @@ class StoreProductListItem(_Base):
     #: The taxes this product carries -- name, rate, account -- so a cart can
     #: show what it will be charged before the customer pays for it.
     taxes: list[dict] = []
+    #: True when the product was removed from this store. The row and its
+    #: quantity are kept so it can be restored.
+    deleted: bool = False
+    deleted_at: str | None = None
 
 
 class StoreProductUpdated(_Base):
@@ -245,6 +249,10 @@ class StoreProductDetail(_Base):
     unit: str = "unit"
     taxes: list[dict] = []
     history: list[StockMovementItem] = []
+    #: True when the product was removed from this store. The quantity is kept
+    #: on the stock row so a restore brings it back as it was.
+    deleted: bool = False
+    deleted_at: str | None = None
 
 
 class LowStockItem(_Base):
@@ -485,6 +493,7 @@ class EmployeeCreated(_Base):
     id: str = ""
     email: str = ""
     full_name: str | None = None
+    phone: str | None = None
     roles: list[str] = []
     store_id: str | None = None
 
@@ -505,6 +514,8 @@ class EmployeeListItem(_Base):
     last_seen_at: str | None = None
     last_ip_address: str | None = None
     created_at: str | None = None
+    deleted: bool = False
+    deleted_at: str | None = None
 
 
 class RoleCreated(_Base):

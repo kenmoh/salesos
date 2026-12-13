@@ -13,9 +13,11 @@ The notification flow:
 """
 
 import logging
-import os
 from uuid import uuid4
 
+import anyio
+
+from app.core.config import settings
 from app.notifications.models import Notification, NotificationTemplate
 from app.notifications.schemas import (
     NotificationResult,
@@ -28,15 +30,21 @@ logger = logging.getLogger("storeflow.notifications")
 
 
 def _get_resend_config() -> tuple[str, str]:
-    api_key = os.environ.get("RESEND_API_KEY", "")
-    from_email = os.environ.get("RESEND_FROM_EMAIL", "noreply@storeflow.ng")
+    # Read through settings, not os.environ: pydantic-settings loads the
+    # .env file into the settings object, but does NOT export it to the
+    # process environment. Reading os.environ here meant a RESEND_API_KEY
+    # that was set in .env looked unset and every email was skipped.
+    api_key = settings.resend_api_key
+    from_email = settings.resend_from_email
     return api_key, from_email
 
 
 def _get_termii_config() -> tuple[str, str, str]:
-    api_key = os.environ.get("TERMII_API_KEY", "")
-    from_name = os.environ.get("TERMII_FROM", "StoreFlow")
-    base_url = os.environ.get("TERMII_BASE_URL", "https://api.termii.com/api")
+    # Same reason as _get_resend_config: settings read the .env file,
+    # os.environ does not.
+    api_key = settings.termii_api_key
+    from_name = settings.termii_from
+    base_url = settings.termii_base_url
     return api_key, from_name, base_url
 
 
@@ -63,6 +71,16 @@ def _send_email_resend(to: str, subject: str, html_body: str) -> bool:
     except Exception as e:
         logger.error("Resend email error: %s", e)
         return False
+
+
+async def send_email(to: str, subject: str, html_body: str) -> bool:
+    """Send a transactional email without blocking the event loop.
+
+    Auth flows (password reset) need the message to leave immediately, so they
+    cannot wait for the notification outbox. The actual HTTP call is still the
+    same Resend transport used by ``send_notification``.
+    """
+    return await anyio.to_thread.run_sync(_send_email_resend, to, subject, html_body)
 
 
 def _send_sms_termii(to: str, message: str) -> bool:

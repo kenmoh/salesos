@@ -20,7 +20,7 @@ The identity system provides:
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -38,14 +38,18 @@ class User(StoreFlowBase):
     - active: Account is active
     - inactive: Account has been deactivated
     - suspended: Account has been suspended
+    - deleted: Account was soft deleted and is hidden from every live list
 
     Attributes:
         tenant_identifier: Reference to the tenant.
-        email: Unique email address for login.
+        email: Email address for login. Unique across every live account;
+            a soft deleted account releases its address so the same person
+            can be added again later.
         password_hash: Hashed password (bcrypt).
         full_name: User's full name.
         phone: Optional phone number.
         status: Account status.
+        deleted_at: When the account was soft deleted (None while it lives).
         totp_secret: TOTP secret for MFA (if enabled).
         totp_enabled: Whether TOTP is enabled.
         last_login_at: Timestamp of last successful login.
@@ -60,15 +64,27 @@ class User(StoreFlowBase):
     """
 
     __tablename__ = "users"
+    __table_args__ = (
+        # The old rule was a plain unique index on the address, which meant a
+        # soft deleted employee kept the address forever. A partial index
+        # frees it while still refusing two live accounts on one address.
+        Index(
+            "uq_users_email_live",
+            "email",
+            unique=True,
+            postgresql_where=text("status <> 'deleted'"),
+        ),
+    )
 
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
     tenant_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False, index=True)
-    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    email: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=True)
     full_name: Mapped[str] = mapped_column(String(100), nullable=False)
     phone: Mapped[str | None] = mapped_column(String(50), nullable=True)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     totp_secret: Mapped[str | None] = mapped_column(String(32), nullable=True)
     totp_enabled: Mapped[bool] = mapped_column(Integer, nullable=False, default=0)
     auto_create_cart: Mapped[bool] = mapped_column(Integer, nullable=False, default=0)

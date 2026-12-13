@@ -40,3 +40,13 @@ OWNER_RANK: int = ROLE_RANKS[OWNER_ROLE_NAME]
 # An unknown role name is treated as unsatisfiable rather than as rank 0, so a
 # typo in a gate cannot quietly pass.
 UNKNOWN_ROLE_RANK: int = 999
+
+# A soft deleted account keeps its row and everything that points at it, but
+# loses every live surface: it cannot sign in, it is hidden from the employee
+# list, and it no longer counts against the tenant user quota.
+DELETED_USER_STATUS = "deleted"
+
+# Redis key that holds the account status for the per request guard. The key
+# is busted whenever the status changes, so a deleted account stops working
+# straight away instead of when the cache entry expires.
+USER_STATUS_CACHE_PREFIX = "sf:user:status:"

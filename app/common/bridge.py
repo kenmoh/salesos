@@ -2500,7 +2500,10 @@ async def _fetch_store_extras(
             )
             .join(Product, StockBalance.product_id == Product.id)
             .join(Category, Product.category_id == Category.id, isouter=True)
-            .where(StockBalance.store_id == sid)
+            .where(
+                StockBalance.store_id == sid,
+                StockBalance.deleted_at.is_(None),
+            )
             .order_by(Product.name)
         )
         result = await session.execute(query)
@@ -2675,7 +2678,7 @@ async def sync_store_products(tenant_id: str, store_id: str) -> dict:
 @cached(
     prefix="store_products:list",
     ttl=30,
-    key_func=lambda tenant_id, store_id, search=None, category=None, page=1, page_size=50, **kw: f"{store_id}:{search or ''}:{category or ''}:{page}:{page_size}",
+    key_func=lambda tenant_id, store_id, search=None, category=None, page=1, page_size=50, include_deleted=False, **kw: f"{store_id}:{search or ''}:{category or ''}:{page}:{page_size}:{int(bool(include_deleted))}",
 )
 async def get_store_products(
     tenant_id: str,
@@ -2684,6 +2687,7 @@ async def get_store_products(
     category: str | None = None,
     page: int = 1,
     page_size: int = 50,
+    include_deleted: bool = False,
 ) -> dict:
     """List products available in a specific store with their stock balances.
 
@@ -2708,6 +2712,13 @@ async def get_store_products(
 
     sdb = _get_sdb("inventory")
     async with sdb.session() as session:
+        # A deleted store product keeps its stock row but is hidden from
+        # every live list. The deleted tab asks for the hidden rows instead.
+        deleted_clause = (
+            StockBalance.deleted_at.is_not(None)
+            if include_deleted
+            else StockBalance.deleted_at.is_(None)
+        )
         query = (
             select(
                 StockBalance,
@@ -2729,6 +2740,7 @@ async def get_store_products(
             .join(Category, Product.category_id == Category.id, isouter=True)
             .where(
                 StockBalance.store_id == UUID(store_id),
+                deleted_clause,
             )
         )
         if search:
@@ -2751,6 +2763,7 @@ async def get_store_products(
             .join(Product, StockBalance.product_id == Product.id, isouter=True)
             .where(
                 StockBalance.store_id == UUID(store_id),
+                deleted_clause,
             )
         )
         if search:
@@ -2789,6 +2802,10 @@ async def get_store_products(
                     "taxes": taxes_by_product.get(
                         str(row.StockBalance.product_id), []
                     ),
+                    "deleted": row.StockBalance.deleted_at is not None,
+                    "deleted_at": row.StockBalance.deleted_at.isoformat()
+                    if row.StockBalance.deleted_at
+                    else None,
                 }
                 for row in rows
             ],
@@ -2800,7 +2817,11 @@ async def get_store_products(
 
 
 async def _store_catalog_count(tenant_id: str, store_id: str) -> int:
-    """Count StoreProduct rows for a store — the canonical per-store cap metric."""
+    """Count StoreProduct rows for a store — the canonical per-store cap metric.
+
+    A deleted store product keeps its row but no longer takes a slot on the
+    plan, so it is not counted.
+    """
     from app.stores.models import StoreProduct
 
     sdb = _get_sdb("inventory")
@@ -2809,6 +2830,7 @@ async def _store_catalog_count(tenant_id: str, store_id: str) -> int:
             select(func.count(StoreProduct.id)).where(
                 StoreProduct.tenant_id == UUID(tenant_id),
                 StoreProduct.store_id == UUID(store_id),
+                StoreProduct.status != "deleted",
             )
         )
         return result.scalar() or 0
@@ -2825,6 +2847,10 @@ async def add_product_to_store(
     Creates a new stock balance record linking the product to the store.
     The product must exist in the catalog and must not already have a
     stock balance in this store.
+
+    A product that was removed from this store before is not a new row. The
+    add restores the soft deleted copy with the quantity it had, so nothing
+    is lost and the store never ends up with two rows for one product.
 
     Args:
         tenant_id: Unique identifier of the tenant.
@@ -2866,7 +2892,13 @@ async def add_product_to_store(
                 StoreProduct.product_id == UUID(product_id),
             )
         )
-        if not existing_sp:
+        if existing_sp and existing_sp.status == "deleted":
+            # The row stays but is hidden. Bring it back instead of creating
+            # a second one, and do not charge it against the store cap.
+            existing_sp.status = "active"
+            existing_sp.deleted_at = None
+            await store_session.commit()
+        elif not existing_sp:
             await enforce_store_product_limit(tenant_id, store_id, store_session)
             store_session.add(
                 StoreProduct(
@@ -2886,6 +2918,21 @@ async def add_product_to_store(
     async with sdb_inventory.session() as inv_session:
         existing = await get_stock_balance(inv_session, UUID(product_id), UUID(store_id))
         if existing:
+            if existing.deleted_at is not None:
+                # Restoring keeps the quantity the product had, so a removed
+                # product never loses its stock behind the merchant's back.
+                existing.deleted_at = None
+                await inv_session.commit()
+                await cache.delete_pattern(
+                    f"sf:cache:store_products:list:{tenant_id}:{store_id}*"
+                )
+                await scope_bump(tenant_id, store_id, (CATALOG,))
+                return {
+                    "product_id": product_id,
+                    "store_id": store_id,
+                    "qty": float(existing.qty),
+                    "restored": True,
+                }
             raise ValueError("product_already_in_store")
 
         balance = StockBalance(
@@ -3386,6 +3433,11 @@ async def update_store_product(
         existing = await get_store_product(session, UUID(store_id), UUID(product_id))
         if not existing:
             return None
+        if existing.status == "deleted":
+            # A removed product is read only until it is restored. Editing it
+            # would change the catalog row behind a product that is not on
+            # any shelf.
+            raise ValueError("product_deleted")
 
         result = await repo_update(session, existing.id, **kwargs)
         await session.commit()
@@ -3556,6 +3608,11 @@ async def get_store_product(
         "block_sale_after_expiry": row.block_sale_after_expiry,
         "taxes": taxes,
         "history": history,
+        # A deleted store product keeps its quantity on the stock row, but the
+        # row is hidden from every live list. The flag lets a deleted tab show
+        # the product and its deletion time without treating it as live.
+        "deleted": balance.deleted_at is not None,
+        "deleted_at": balance.deleted_at.isoformat() if balance.deleted_at else None,
     }
 
 
@@ -3563,39 +3620,145 @@ async def delete_store_product(
     tenant_id: str,
     store_id: str,
     product_id: str,
+    actor_id: str | None = None,
 ) -> bool:
-    """Remove a product from a store (deletes stock balance + store_product)."""
+    """Remove a product from one store without losing the record.
+
+    The store link and the stock row are both marked deleted, so the product
+    leaves this store's list, its stock and its reports, while the catalog
+    product and every other store of the tenant keep it. The quantity stays
+    on the stock row, so a restore brings the product back with the count it
+    had.
+
+    The stock row is marked first on purpose. A failure after that point
+    leaves the product hidden rather than live without a quantity.
+    """
     from app.inventory.models import StockBalance
     from app.inventory.repository import get_stock_balance
     from app.stores.models import StoreProduct
 
+    tid = UUID(tenant_id)
+    sid = UUID(store_id)
+    pid = UUID(product_id)
+    now = datetime.now(UTC)
+
     sdb_inventory = _get_sdb("inventory")
     async with sdb_inventory.session() as session:
-        balance = await get_stock_balance(session, UUID(product_id), UUID(store_id))
+        balance = await get_stock_balance(session, pid, sid)
         if not balance:
             raise ValueError("product_not_in_store")
         if float(balance.reserved_qty) > 0:
             raise ValueError("has_reserved_stock")
-        await session.delete(balance)
-        await session.commit()
+        if balance.deleted_at is None:
+            balance.deleted_at = now
+            await session.commit()
 
     sdb_stores = _get_sdb("stores")
     async with sdb_stores.session() as session:
         result = await session.execute(
             select(StoreProduct).where(
-                StoreProduct.tenant_id == UUID(tenant_id),
-                StoreProduct.store_id == UUID(store_id),
-                StoreProduct.product_id == UUID(product_id),
+                StoreProduct.tenant_id == tid,
+                StoreProduct.store_id == sid,
+                StoreProduct.product_id == pid,
             )
         )
         sp = result.scalar_one_or_none()
-        if sp:
-            await session.delete(sp)
+        if sp and sp.status != "deleted":
+            sp.status = "deleted"
+            sp.deleted_at = now
             await session.commit()
+
+    await _log_store_product_change(
+        tenant_id=tid,
+        store_id=sid,
+        product_id=pid,
+        actor_id=actor_id,
+        action="store_product_deleted",
+    )
 
     await cache.delete_pattern(f"sf:cache:store_products:list:{tenant_id}:{store_id}*")
     await scope_bump(tenant_id, store_id, (CATALOG,))
     return True
+
+
+async def restore_store_product(
+    tenant_id: str,
+    store_id: str,
+    product_id: str,
+    actor_id: str | None = None,
+) -> bool:
+    """Bring a soft deleted store product back with the quantity it had."""
+    from app.inventory.models import StockBalance
+    from app.inventory.repository import get_stock_balance
+    from app.stores.models import StoreProduct
+
+    tid = UUID(tenant_id)
+    sid = UUID(store_id)
+    pid = UUID(product_id)
+
+    sdb_inventory = _get_sdb("inventory")
+    async with sdb_inventory.session() as session:
+        balance = await get_stock_balance(session, pid, sid)
+        if not balance:
+            raise ValueError("product_not_in_store")
+        if balance.deleted_at is not None:
+            balance.deleted_at = None
+            await session.commit()
+
+    sdb_stores = _get_sdb("stores")
+    async with sdb_stores.session() as session:
+        result = await session.execute(
+            select(StoreProduct).where(
+                StoreProduct.tenant_id == tid,
+                StoreProduct.store_id == sid,
+                StoreProduct.product_id == pid,
+            )
+        )
+        sp = result.scalar_one_or_none()
+        if sp and sp.status == "deleted":
+            sp.status = "active"
+            sp.deleted_at = None
+            await session.commit()
+
+    await _log_store_product_change(
+        tenant_id=tid,
+        store_id=sid,
+        product_id=pid,
+        actor_id=actor_id,
+        action="store_product_restored",
+    )
+
+    await cache.delete_pattern(f"sf:cache:store_products:list:{tenant_id}:{store_id}*")
+    await scope_bump(tenant_id, store_id, (CATALOG,))
+    return True
+
+
+async def _log_store_product_change(
+    *,
+    tenant_id: UUID,
+    store_id: UUID,
+    product_id: UUID,
+    actor_id: str | None,
+    action: str,
+) -> None:
+    """Record a product removal or restoration in the auth audit trail."""
+    from app.identity.models import AuthAuditLog
+
+    sdb_identity = _get_sdb("identity")
+    async with sdb_identity.session() as audit_session:
+        audit_session.add(
+            AuthAuditLog(
+                user_id=UUID(actor_id) if actor_id else None,
+                tenant_id=tenant_id,
+                action=action,
+                details=json.dumps({
+                    "store_id": str(store_id),
+                    "product_id": str(product_id),
+                    "by": actor_id or "",
+                }),
+            )
+        )
+        await audit_session.commit()
 
 
 async def list_store_products(
@@ -3649,6 +3812,8 @@ async def list_store_products(
                     "reorder_point": sp.reorder_point,
                     "image_url": sp.image_url,
                     "status": sp.status,
+                    "deleted": sp.status == "deleted",
+                    "deleted_at": sp.deleted_at.isoformat() if sp.deleted_at else None,
                 }
                 for sp in result["items"]
             ],
@@ -3693,6 +3858,8 @@ async def get_store_product_detail(
             "reorder_point": sp.reorder_point,
             "image_url": sp.image_url,
             "status": sp.status,
+            "deleted": sp.status == "deleted",
+            "deleted_at": sp.deleted_at.isoformat() if sp.deleted_at else None,
         }
 
 
@@ -6206,6 +6373,9 @@ async def lookup_product_by_scan(store_id: str, product_id: str) -> dict | None:
     Resolves the tenant from the store_id, fetches the catalog product,
     and overlays store-specific pricing if a store_product exists.
 
+    A product that was removed from this store scans as not found, so a
+    deleted product cannot be brought back through the till.
+
     Args:
         store_id: The store UUID from the QR payload.
         product_id: The product UUID from the QR payload.
@@ -6229,6 +6399,8 @@ async def lookup_product_by_scan(store_id: str, product_id: str) -> dict | None:
         tenant_id = store.tenant_id
 
         store_product = await get_store_product(store_session, store_uid, product_uid)
+        if store_product is not None and store_product.status == "deleted":
+            return None
 
         balance_q = (
             select(StockBalance.qty)
@@ -6236,6 +6408,7 @@ async def lookup_product_by_scan(store_id: str, product_id: str) -> dict | None:
                 StockBalance.tenant_id == tenant_id,
                 StockBalance.store_id == store_uid,
                 StockBalance.product_id == product_uid,
+                StockBalance.deleted_at.is_(None),
             )
         )
         balance_result = await store_session.execute(balance_q)
@@ -6738,6 +6911,10 @@ async def add_to_cart(
             inv_sdb = _get_sdb("inventory")
             async with inv_sdb.session() as inv_session:
                 stock = await get_stock_balance(inv_session, UUID(product_id), cart.store_id)
+                if stock is not None and stock.deleted_at is not None:
+                    # The product was removed from this store. It cannot be
+                    # sold until somebody restores it.
+                    raise ValueError("product_not_available")
                 available = float(stock.qty) if stock else 0
                 if new_cart_qty > available:
                     raise ValueError("insufficient_stock")
@@ -6872,6 +7049,12 @@ async def clear_cart(
                 session.add(write.to_model())
             cleared += 1
 
+        if cleared:
+            # A cart with nothing left in it is finished, not still active.
+            # Keeping it active would let the POS keep adding to a cart the
+            # cashier has explicitly closed.
+            cart.status = "voided"
+
         await session.commit()
 
     # Log each item individually
@@ -6927,7 +7110,12 @@ async def remove_cart_item(tenant_id: str, item_id: str, actor_id: str | None = 
     Raises:
         ValueError: If the cart item is not found.
     """
-    from app.cart.repository import get_cart_item, remove_cart_item
+    from app.cart.repository import (
+        get_cart_item,
+        get_cart_items,
+        remove_cart_item,
+        update_cart_status,
+    )
     from app.cart.schemas import RemoveItemCommand
     from app.cart.service import plan_remove_item
 
@@ -6947,6 +7135,11 @@ async def remove_cart_item(tenant_id: str, item_id: str, actor_id: str | None = 
         await remove_cart_item(session, UUID(item_id))
         for write in outbox:
             session.add(write.to_model())
+
+        remaining = await get_cart_items(session, item.cart_id)
+        if not remaining:
+            await update_cart_status(session, item.cart_id, "voided")
+
         await session.commit()
 
         # Log direct deletion to tenant audit trail
@@ -6998,7 +7191,12 @@ async def void_cart_item(
     from datetime import UTC as _UTC, datetime as _datetime
 
     from app.core.security import verify_pin
-    from app.cart.repository import get_cart_item, remove_cart_item
+    from app.cart.repository import (
+        get_cart_item,
+        get_cart_items,
+        remove_cart_item,
+        update_cart_status,
+    )
     from app.cart.schemas import RemoveItemCommand
     from app.cart.service import plan_remove_item
     from app.identity.models import (
@@ -7077,6 +7275,12 @@ async def void_cart_item(
             await remove_cart_item(session, UUID(item_id))
             for write in outbox:
                 session.add(write.to_model())
+
+            remaining = await get_cart_items(session, item.cart_id)
+            if not remaining:
+                # The last line is gone, so close the cart instead of leaving
+                # an empty active cart the cashier can keep scanning into.
+                await update_cart_status(session, item.cart_id, "voided")
         else:
             # Partial void — reduce qty
             item.qty = Decimal(str(item_qty - void_qty))
@@ -7304,6 +7508,7 @@ async def checkout_cart(
                         sa_select(StoreProduct).where(
                             StoreProduct.store_id == checkout_store_id,
                             StoreProduct.product_id.in_([p.id for p in products]),
+                            StoreProduct.status != "deleted",
                         )
                     )
                     id_to_pub = {p.id: p.public_id for p in products}
@@ -10575,9 +10780,17 @@ async def list_stock_balances(
                 Product.sku.label("product_sku"),
             )
             .join(Product, Product.id == StockBalance.product_id)
-            .where(StockBalance.tenant_id == tenant_uid)
+            .where(
+                StockBalance.tenant_id == tenant_uid,
+                # A deleted store product keeps its quantity but is hidden
+                # from every live stock view.
+                StockBalance.deleted_at.is_(None),
+            )
         )
-        cq = select(func.count(StockBalance.id)).where(StockBalance.tenant_id == tenant_uid)
+        cq = select(func.count(StockBalance.id)).where(
+            StockBalance.tenant_id == tenant_uid,
+            StockBalance.deleted_at.is_(None),
+        )
 
         if store_id:
             q = q.where(StockBalance.store_id == UUID(store_id))

@@ -279,6 +279,8 @@ class TestVoidCartItem:
         with (
             patch("app.cart.repository.get_cart_item", new_callable=AsyncMock, return_value=mock_item),
             patch("app.cart.repository.remove_cart_item", new_callable=AsyncMock),
+            patch("app.cart.repository.get_cart_items", new_callable=AsyncMock, return_value=[]),
+            patch("app.cart.repository.update_cart_status", new_callable=AsyncMock) as update_status,
             patch("app.cart.service.plan_remove_item", return_value=[
                 OutboxWrite(event=MagicMock(event_type="cart.item.removed"), aggregate_type="cart_item", aggregate_id=str(item_id))
             ]),
@@ -289,6 +291,62 @@ class TestVoidCartItem:
             )
             assert resp.status_code == 200
             assert resp.json()["data"]["success"] is True
+            # The last line closed the cart instead of leaving it active.
+            update_status.assert_awaited_once()
+            assert update_status.await_args.args[1] == mock_item.cart_id
+            assert update_status.await_args.args[2] == "voided"
+
+    @patch("app.common.bridge._get_sdb")
+    @patch("app.core.security.verify_pin", return_value=True)
+    async def test_void_keeps_cart_active_when_other_items_remain(
+        self, mock_verify, mock_get_sdb, client
+    ):
+        """Removing one of several lines must not close the cart."""
+        from app.common.events.outbox import OutboxWrite
+
+        item_id = uuid4()
+
+        mock_pin = MagicMock()
+        mock_pin.user_id = uuid4()
+        mock_pin.pin_hash = "hashed_pin"
+
+        identity_session = _make_identity_session(supervisor_pins=[mock_pin], has_permission=True)
+        cart_session = _make_cart_session()
+
+        def get_sdb(name):
+            sdb = MagicMock()
+            sdb.session.return_value = identity_session if name == "identity" else cart_session
+            return sdb
+
+        mock_get_sdb.side_effect = get_sdb
+
+        mock_item = MagicMock()
+        mock_item.id = item_id
+        mock_item.cart_id = uuid4()
+        mock_item.product_id = uuid4()
+        mock_item.name = "Test Product"
+        mock_item.qty = 3
+        mock_item.unit_price = "100.00"
+
+        with (
+            patch("app.cart.repository.get_cart_item", new_callable=AsyncMock, return_value=mock_item),
+            patch("app.cart.repository.remove_cart_item", new_callable=AsyncMock),
+            patch(
+                "app.cart.repository.get_cart_items",
+                new_callable=AsyncMock,
+                return_value=[MagicMock()],
+            ),
+            patch("app.cart.repository.update_cart_status", new_callable=AsyncMock) as update_status,
+            patch("app.cart.service.plan_remove_item", return_value=[
+                OutboxWrite(event=MagicMock(event_type="cart.item.removed"), aggregate_type="cart_item", aggregate_id=str(item_id))
+            ]),
+        ):
+            resp = await client.post(
+                f"/cart/items/{item_id}/void",
+                json={"supervisor_pin": "1234"},
+            )
+            assert resp.status_code == 200
+            update_status.assert_not_awaited()
 
     @patch("app.common.bridge._get_sdb")
     async def test_void_invalid_pin(self, mock_get_sdb, client):
@@ -428,6 +486,8 @@ class TestVoidCartItem:
         with (
             patch("app.cart.repository.get_cart_item", new_callable=AsyncMock, return_value=mock_item),
             patch("app.cart.repository.remove_cart_item", new_callable=AsyncMock),
+            patch("app.cart.repository.get_cart_items", new_callable=AsyncMock, return_value=[]),
+            patch("app.cart.repository.update_cart_status", new_callable=AsyncMock),
             patch("app.cart.service.plan_remove_item", side_effect=capture_plan),
         ):
             resp = await client.post(
@@ -437,6 +497,61 @@ class TestVoidCartItem:
             assert resp.status_code == 200
             assert captured_command is not None
             assert captured_command.approved_by == supervisor_id
+
+
+class TestClearCartBridge:
+    """bridge.clear_cart closes the cart once every line is gone."""
+
+    @patch("app.common.bridge._get_sdb")
+    @patch("app.core.security.verify_pin", return_value=True)
+    async def test_clear_cart_marks_cart_voided(self, mock_verify, mock_get_sdb):
+        import app.common.bridge as bridge
+
+        tenant_id = uuid4()
+        actor_id = uuid4()
+        cart_id = uuid4()
+
+        mock_pin = MagicMock()
+        mock_pin.user_id = uuid4()
+        mock_pin.pin_hash = "hashed_pin"
+
+        identity_session = _make_identity_session(supervisor_pins=[mock_pin], has_permission=True)
+        cart_session = _make_cart_session()
+
+        def get_sdb(name):
+            sdb = MagicMock()
+            sdb.session.return_value = identity_session if name == "identity" else cart_session
+            return sdb
+
+        mock_get_sdb.side_effect = get_sdb
+
+        cart = MagicMock()
+        cart.status = "active"
+        cart.tenant_id = tenant_id
+
+        item = MagicMock()
+        item.id = uuid4()
+        item.cart_id = cart_id
+        item.product_id = uuid4()
+        item.name = "Test Product"
+        item.qty = 1
+        item.unit_price = "100.00"
+
+        with (
+            patch("app.cart.repository.get_cart_by_id", new_callable=AsyncMock, return_value=cart),
+            patch("app.cart.repository.get_cart_items", new_callable=AsyncMock, return_value=[item]),
+            patch("app.cart.repository.remove_cart_item", new_callable=AsyncMock),
+            patch("app.cart.service.plan_remove_item", return_value=[]),
+        ):
+            result = await bridge.clear_cart(
+                tenant_id=str(tenant_id),
+                cart_id=str(cart_id),
+                actor_id=str(actor_id),
+                supervisor_pin="1234",
+            )
+
+        assert result == {"cleared": 1}
+        assert cart.status == "voided"
 
 
 class TestClearCart:

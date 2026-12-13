@@ -1,6 +1,8 @@
 import json
+import logging
 import secrets
 from datetime import UTC, datetime, timedelta
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import Request
@@ -32,9 +34,22 @@ from app.core.security import (
     verify_session_hash,
     verify_totp,
 )
+from app.identity.constants import (
+    DELETED_USER_STATUS,
+    OWNER_ROLE_NAME,
+    USER_STATUS_CACHE_PREFIX,
+)
 from app.identity.models import User, Role, UserRole, Permission, RolePermission, AuthAuditLog
 from app.identity.repository import log_auth_event
+from app.notifications.service import send_email
+from app.notifications.templates import render_password_reset_email
 from app.tenancy.models import Tenant
+
+logger = logging.getLogger("storeflow.auth")
+
+# Distinguishes "the caller omitted this field" from "the caller explicitly
+# sent null/empty to clear it".
+_UNSET = object()
 
 
 class AuthError(Exception):
@@ -85,7 +100,15 @@ async def record_user_device(
 
 
 async def _get_user_by_email(session, email: str) -> dict | None:
-    result = await session.execute(select(User).where(User.email == email))
+    """Find the live account that owns an email address.
+
+    A soft deleted account is skipped on purpose. Its address is free, and
+    another person may already be using it, so the deleted row must never
+    answer a sign in or a password reset.
+    """
+    result = await session.execute(
+        select(User).where(User.email == email, User.status != DELETED_USER_STATUS)
+    )
     user = result.scalar_one_or_none()
     if not user:
         return None
@@ -359,11 +382,22 @@ async def forgot_password(*, session, email, req):
     user = await _get_user_by_email(session, email)
     if not user:
         return
+    from sqlalchemy import delete
+
     from app.identity.models import PasswordResetToken
 
+    user_id = UUID(user["user_id"])
+
+    # One live token per account. Issuing a new one retires the previous
+    # links, so a leaked older email cannot be used after a fresh request.
+    await session.execute(
+        delete(PasswordResetToken).where(PasswordResetToken.user_id == user_id)
+    )
+
+    reset_token = generate_reset_token()
     token = PasswordResetToken(
-        user_id=UUID(user["user_id"]),
-        token_hash=hash_token(generate_reset_token()),
+        user_id=user_id,
+        token_hash=hash_token(reset_token),
         expires_at=datetime.now(UTC) + timedelta(hours=2),
         ip_address=_ip(req),
     )
@@ -379,6 +413,29 @@ async def forgot_password(*, session, email, req):
             user_agent=req.headers.get("user-agent", ""),
         ),
     )
+
+    reset_url = (
+        f"{settings.web_app_url.rstrip('/')}/auth"
+        f"?mode=reset&token={quote(reset_token, safe='')}"
+    )
+    try:
+        sent = await send_email(
+            to=user["email"],
+            subject="Reset your StoreFlow password",
+            html_body=render_password_reset_email(reset_url, reset_token),
+        )
+        if not sent:
+            # ERROR, not WARNING: this is the difference between a reset
+            # request that works and one that silently never arrives.
+            logger.error(
+                "Password reset email was not sent for user %s "
+                "(check RESEND_API_KEY / RESEND_FROM_EMAIL)",
+                user["user_id"],
+            )
+    except Exception:
+        # The token is already persisted; never turn a mail-provider hiccup
+        # into an error that reveals whether the address exists.
+        logger.exception("Password reset email failed for user %s", user["user_id"])
 
 
 async def complete_reset(*, session, token, new_pw, req):
@@ -401,6 +458,10 @@ async def complete_reset(*, session, token, new_pw, req):
     await session.delete(prt)
     await session.flush()
     await bust_perms(str(user.id))
+    # A reset is the owner saying "this password is compromised". Every
+    # session that was opened with the old password has to go, otherwise the
+    # stolen device stays signed in.
+    await revoke_all_sessions(str(user.id))
     await log_auth_event(
         session,
         AuthAuditLog(
@@ -448,7 +509,12 @@ async def create_employee(
     from app.core.security import hash_password as hp
     from app.identity.models import User as IdUser
 
-    existing = await session.execute(select(IdUser).where(IdUser.email == email))
+    existing = await session.execute(
+        select(IdUser).where(
+            IdUser.email == email,
+            IdUser.status != DELETED_USER_STATUS,
+        )
+    )
     if existing.scalar_one_or_none():
         raise AuthError("A user with this email already exists", "duplicate_email")
 
@@ -504,7 +570,15 @@ async def create_employee(
 
 
 async def update_employee(
-    *, session, business_id: str, user_id: str, full_name=None, phone=None, email=None, store_id=None, roles=None
+    *,
+    session,
+    business_id: str,
+    user_id: str,
+    full_name=_UNSET,
+    phone=_UNSET,
+    email=_UNSET,
+    store_id=_UNSET,
+    roles=_UNSET,
 ):
     from sqlalchemy import delete
 
@@ -516,21 +590,31 @@ async def update_employee(
     user = result.scalar_one_or_none()
     if not user:
         raise AuthError("Employee not found", "not_found")
+    if user.status == DELETED_USER_STATUS:
+        raise AuthError("This employee has been deleted", "employee_deleted")
 
-    if email and email != user.email:
-        dup = await session.execute(select(IdUser).where(IdUser.email == email))
+    if email is not _UNSET and email and email != user.email:
+        dup = await session.execute(
+            select(IdUser).where(
+                IdUser.email == email,
+                IdUser.id != user.id,
+                IdUser.status != DELETED_USER_STATUS,
+            )
+        )
         if dup.scalar_one_or_none():
             raise AuthError("A user with this email already exists", "duplicate_email")
         user.email = email
 
-    if full_name is not None:
+    if full_name is not _UNSET and full_name is not None:
         user.full_name = full_name
-    if phone is not None:
-        user.phone = phone
-    if store_id is not None:
+    if phone is not _UNSET:
+        # An explicit null/empty string clears the phone number.
+        user.phone = phone or None
+    if store_id is not _UNSET:
+        # An explicit null/empty string clears the store assignment.
         user.store_id = UUID(store_id) if store_id else None
 
-    if roles is not None:
+    if roles is not _UNSET and roles is not None:
         role_names = [name for name in roles if name]
         await session.execute(delete(UserRole).where(UserRole.user_id == user.id))
         seen: set[str] = set()
@@ -566,7 +650,14 @@ async def update_employee(
     }
 
 
-async def delete_employee(*, session, business_id: str, user_id: str):
+async def delete_employee(*, session, business_id, user_id, actor_id=None):
+    """Soft delete a tenant employee.
+
+    The row stays, so sales, receipts and audit entries keep pointing at the
+    person they recorded. The account loses every session, disappears from
+    the live employee list, and releases its email address for a new
+    employee to take.
+    """
     from app.identity.models import User as IdUser
 
     result = await session.execute(
@@ -575,13 +666,53 @@ async def delete_employee(*, session, business_id: str, user_id: str):
     user = result.scalar_one_or_none()
     if not user:
         raise AuthError("Employee not found", "not_found")
+    if user.status == DELETED_USER_STATUS:
+        raise AuthError("This employee is already deleted", "already_deleted")
 
-    await session.delete(user)
+    if actor_id and str(user.id) == str(actor_id):
+        raise AuthError("You cannot delete your own account", "cannot_delete_self")
+
+    if await _is_last_owner(session, business_id, user):
+        raise AuthError(
+            "You cannot delete the last owner of this business",
+            "cannot_delete_last_owner",
+        )
+
+    user.status = DELETED_USER_STATUS
+    user.deleted_at = datetime.now(UTC)
     await session.flush()
-    return {"deleted": True}
+
+    # A removed employee must lose every device they were signed in on, and
+    # the per request guard has to see the new status straight away rather
+    # than when the cache entry expires.
+    await revoke_all_sessions(str(user.id))
+    await cache_set(
+        f"{USER_STATUS_CACHE_PREFIX}{user.id}", DELETED_USER_STATUS, 300
+    )
+
+    await log_auth_event(
+        session,
+        AuthAuditLog(
+            user_id=str(user.id),
+            tenant_id=str(user.tenant_id),
+            action="employee_deleted",
+            details=json.dumps({"by": actor_id or "", "email": user.email}),
+        ),
+    )
+    return {
+        "deleted": True,
+        "user_id": str(user.id),
+        "deleted_at": user.deleted_at.isoformat(),
+    }
 
 
-async def set_employee_status(*, session, business_id: str, user_id: str, status: str):
+async def restore_employee(*, session, business_id, user_id, actor_id=None):
+    """Bring a soft deleted employee back.
+
+    The account returns as active with the roles and the store it held, so
+    a mistaken delete costs nothing. The address is the one thing that can
+    block the restore: another live employee may already be using it.
+    """
     from app.identity.models import User as IdUser
 
     result = await session.execute(
@@ -590,6 +721,92 @@ async def set_employee_status(*, session, business_id: str, user_id: str, status
     user = result.scalar_one_or_none()
     if not user:
         raise AuthError("Employee not found", "not_found")
+    if user.status != DELETED_USER_STATUS:
+        raise AuthError("This employee is not deleted", "not_deleted")
+
+    taken = await session.execute(
+        select(IdUser).where(
+            IdUser.email == user.email,
+            IdUser.id != user.id,
+            IdUser.status != DELETED_USER_STATUS,
+        )
+    )
+    if taken.scalar_one_or_none():
+        raise AuthError(
+            "Another employee already uses this email address",
+            "email_taken",
+        )
+
+    user.status = "active"
+    user.deleted_at = None
+    await session.flush()
+
+    # Drop the cached status so the guard reads the live row again.
+    await cache_del(f"{USER_STATUS_CACHE_PREFIX}{user.id}")
+
+    await log_auth_event(
+        session,
+        AuthAuditLog(
+            user_id=str(user.id),
+            tenant_id=str(user.tenant_id),
+            action="employee_restored",
+            details=json.dumps({"by": actor_id or "", "email": user.email}),
+        ),
+    )
+    return {
+        "id": str(user.id),
+        "email": user.email,
+        "full_name": user.full_name,
+        "status": user.status,
+        "is_active": user.status == "active",
+        "deleted": False,
+        "deleted_at": None,
+    }
+
+
+async def _is_last_owner(session, business_id, user) -> bool:
+    """True when the employee is an owner and the only live owner left.
+
+    Deleting the last owner would leave the business with nobody who can
+    administer it, so the delete is refused instead.
+    """
+    from sqlalchemy import func
+
+    from app.identity.models import User as IdUser
+
+    is_owner = await session.execute(
+        select(func.count())
+        .select_from(UserRole)
+        .join(Role, Role.id == UserRole.role_id)
+        .where(UserRole.user_id == user.id, Role.name == OWNER_ROLE_NAME)
+    )
+    if not (is_owner.scalar() or 0):
+        return False
+
+    live_owners = await session.execute(
+        select(func.count(func.distinct(IdUser.id)))
+        .join(UserRole, UserRole.user_id == IdUser.id)
+        .join(Role, Role.id == UserRole.role_id)
+        .where(
+            Role.name == OWNER_ROLE_NAME,
+            IdUser.tenant_id == UUID(business_id),
+            IdUser.status != DELETED_USER_STATUS,
+        )
+    )
+    return (live_owners.scalar() or 0) <= 1
+
+
+async def set_employee_status(*, session, business_id, user_id, status: str):
+    from app.identity.models import User as IdUser
+
+    result = await session.execute(
+        select(IdUser).where(IdUser.id == UUID(user_id), IdUser.tenant_id == UUID(business_id))
+    )
+    user = result.scalar_one_or_none()
+    if not user:
+        raise AuthError("Employee not found", "not_found")
+    if user.status == DELETED_USER_STATUS:
+        raise AuthError("This employee has been deleted", "employee_deleted")
 
     user.status = status
     await session.flush()
@@ -722,13 +939,19 @@ async def login_with_social(*, session, id_token: str, provider: str, req):
         select(IdUser).where(
             IdUser.provider == provider,
             IdUser.provider_id == provider_user_id,
+            IdUser.status != DELETED_USER_STATUS,
         )
     )
     user = result.scalar_one_or_none()
 
     if not user:
         # Try by email
-        result = await session.execute(select(IdUser).where(IdUser.email == email))
+        result = await session.execute(
+            select(IdUser).where(
+                IdUser.email == email,
+                IdUser.status != DELETED_USER_STATUS,
+            )
+        )
         user = result.scalar_one_or_none()
         if user:
             # Link social account to existing user

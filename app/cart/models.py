@@ -28,6 +28,7 @@ class Cart(StoreFlowBase):
     Status values:
     - active: Cart is being used
     - checked_out: Cart converted to a sale
+    - voided: Every item was voided, so the cart was closed
     - expired: Cart has expired
 
     Attributes:

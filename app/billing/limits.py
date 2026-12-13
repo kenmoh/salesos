@@ -163,9 +163,15 @@ async def count_store_products(tenant_id: str, store_id: str, session) -> int:
 
 async def count_tenant_users(tenant_id: str, session) -> int:
     from app.identity.models import User
+    from app.identity.constants import DELETED_USER_STATUS
 
+    # A deleted employee keeps its row but no longer takes a seat on the
+    # plan, so the quota counts the people who are actually working.
     result = await session.execute(
-        select(func.count(User.id)).where(User.tenant_id == UUID(tenant_id))
+        select(func.count(User.id)).where(
+            User.tenant_id == UUID(tenant_id),
+            User.status != DELETED_USER_STATUS,
+        )
     )
     return result.scalar() or 0
 

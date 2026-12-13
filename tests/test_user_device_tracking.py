@@ -221,6 +221,7 @@ class TestTenantReadPaths:
             "last_seen_at": None,
             "last_ip_address": "10.0.0.4",
             "role": "cashier",
+            "deleted_at": None,
         }
         result = MagicMock()
         result.mappings = MagicMock(return_value=MagicMock(all=MagicMock(return_value=[row])))

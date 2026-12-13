@@ -92,7 +92,7 @@ class ApiSettings(BaseSettings):
     email_from_name: str = "StoreFlow"
 
     resend_api_key: str = Field(default="", alias="RESEND_API_KEY")
-    resend_from_email: str = Field(default="noreply@salesos.ng", alias="RESEND_FROM_EMAIL")
+    resend_from_email: str = Field(default="noreply@storeflow.ng", alias="RESEND_FROM_EMAIL")
 
     logfire_token: str = Field(default="", alias="LOGFIRE_TOKEN")
 
@@ -125,6 +125,11 @@ class ApiSettings(BaseSettings):
 
     api_base_url: str = Field(
         default="https://salesos.fastapicloud.dev", alias="API_BASE_URL"
+    )
+    # Where the web console lives. Password-reset emails link here so the
+    # recipient can finish on any device without the mobile app installed.
+    web_app_url: str = Field(
+        default="https://storeflow.servi-pal.com", alias="WEB_APP_URL"
     )
 
     ai_groq_api_key: str = Field(default="", alias="AI_GROQ_API_KEY")
@@ -198,6 +203,15 @@ class ApiSettings(BaseSettings):
                 ", ".join(missing),
             )
             sys.exit(1)
+
+        if not self.resend_api_key:
+            # Not fatal — the POS must still run without email — but every
+            # transactional email (password reset included) will be skipped,
+            # so it has to be loud.
+            logger.critical(
+                "RESEND_API_KEY is not set: transactional email (password reset) "
+                "will be skipped until it is configured."
+            )
 
 
 @lru_cache

@@ -169,6 +169,11 @@ async def add_item(cart_id: str, body: AddItemRequest, ctx: TenantDep):
             )
         if str(e) == "product_not_found":
             raise HTTPException(status_code=404, detail="Product not found")
+        if str(e) == "product_not_available":
+            raise HTTPException(
+                status_code=400,
+                detail="This product was removed from this store and cannot be sold.",
+            )
         raise
 
 

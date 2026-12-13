@@ -1,11 +1,41 @@
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.common.db.base import StoreFlowBase
+
+
+class ProductImportTemplate(StoreFlowBase):
+    __tablename__ = "product_import_templates"
+    __table_args__ = (
+        CheckConstraint(
+            "format IN ('csv', 'xlsx')",
+            name="ck_product_import_templates_format",
+        ),
+        UniqueConstraint("format", name="uq_product_import_templates_format"),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    format: Mapped[str] = mapped_column(String(8), nullable=False)
+    url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        server_default=func.now(),
+        onupdate=lambda: datetime.now(UTC),
+    )
 
 
 class TransferRequest(StoreFlowBase):
@@ -66,6 +96,7 @@ class StockBalance(StoreFlowBase):
     reserved_qty: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
     min_stock_level: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False, default=0)
     unit_cost: Mapped[float | None] = mapped_column(Numeric(15, 2), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )

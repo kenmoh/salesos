@@ -159,7 +159,7 @@ async def get_store_product_by_name(
             StoreProduct.tenant_id == tenant_id,
             StoreProduct.store_id == store_id,
             StoreProduct.name.ilike(name.strip()),
-            StoreProduct.status != "discontinued",
+            StoreProduct.status.notin_(("discontinued", "deleted")),
         )
         .order_by(StoreProduct.name)
         .limit(1)
@@ -179,6 +179,10 @@ async def list_store_products(
 ) -> dict:
     """List store products with optional filtering and pagination.
 
+    A deleted store product keeps its row but is hidden from the live list.
+    Passing ``status="deleted"`` asks for the hidden rows instead, which is
+    what the deleted tab needs.
+
     Args:
         session: Async SQLAlchemy session.
         tenant_id: Filter by tenant UUID.
@@ -191,11 +195,17 @@ async def list_store_products(
     Returns:
         Dict with items, total, page, and page_size keys.
     """
+    live_clause = (
+        StoreProduct.status == "deleted"
+        if status == "deleted"
+        else StoreProduct.status != "deleted"
+    )
     query = select(StoreProduct).where(
         StoreProduct.tenant_id == tenant_id,
         StoreProduct.store_id == store_id,
+        live_clause,
     )
-    if status:
+    if status and status != "deleted":
         query = query.where(StoreProduct.status == status)
     if search:
         query = query.where(StoreProduct.name.ilike(f"%{search}%"))
@@ -203,8 +213,9 @@ async def list_store_products(
     count_query = select(StoreProduct.id).where(
         StoreProduct.tenant_id == tenant_id,
         StoreProduct.store_id == store_id,
+        live_clause,
     )
-    if status:
+    if status and status != "deleted":
         count_query = count_query.where(StoreProduct.status == status)
     if search:
         count_query = count_query.where(StoreProduct.name.ilike(f"%{search}%"))

@@ -2,9 +2,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from app.core.approval import require_supervisor_approval
-from app.core.dependencies import TenantDep, DbTenantDep, require_permission
-from app.core.responses import DataResponse, PaginatedResponse, ok, paginated
 from app.auth.schemas.responses import (
     CategoryCreated,
     CategoryDetail,
@@ -17,13 +14,12 @@ from app.auth.schemas.responses import (
     LowStockItem,
     MinStockLevelResult,
     ProductCreatedForStore,
+    ProductStockSeries,
     StockAdjustmentResult,
     StockBalanceItem,
-    ProductStockSeries,
     StockMovementItem,
     StoreProductAdded,
     StoreProductDetail,
-    StoreProductListItem,
     StoreProductsResponse,
     StoreProductUpdated,
     SuccessResponse,
@@ -51,11 +47,46 @@ from app.auth.schemas.schema import (
     TransferRequestFulfill,
     TransferRequestReject,
 )
-import app.common.bridge as bridge
-from app.common import services
-
+from app.common import bridge, services
+from app.core.approval import require_supervisor_approval
+from app.core.dependencies import DbTenantDep, TenantDep, require_permission
+from app.core.responses import DataResponse, PaginatedResponse, ok, paginated
+from app.inventory.product_import_templates import (
+    ProductImportTemplates,
+    build_product_import_field_guide,
+)
 
 router = APIRouter(prefix="/inventory", tags=["Inventory"])
+
+
+@router.get(
+    "/product-import/templates",
+    response_model=DataResponse[ProductImportTemplates],
+    dependencies=[Depends(require_permission("inventory:write"))],
+)
+async def product_import_templates(ctx: DbTenantDep):
+    from sqlalchemy import select
+
+    from app.inventory.models import ProductImportTemplate
+    from app.tenancy.models import Tenant
+    from app.tenancy.settings import currency_code
+
+    result = await ctx.session.execute(select(ProductImportTemplate))
+    urls = {row.format: row.url for row in result.scalars().all()}
+    if any(not urls.get(template_format) for template_format in ("csv", "xlsx")):
+        raise HTTPException(status_code=503, detail="Product import templates are not configured")
+
+    tenant_result = await ctx.session.execute(
+        select(Tenant.settings).where(Tenant.id == UUID(ctx.user.business_id))
+    )
+    tenant_currency = currency_code(tenant_result.scalar_one_or_none())
+    data = ProductImportTemplates(
+        csv_url=urls["csv"],
+        xlsx_url=urls["xlsx"],
+        currency_code=tenant_currency,
+        fields=build_product_import_field_guide(tenant_currency),
+    )
+    return ok(data)
 
 
 @router.post(
@@ -85,6 +116,7 @@ async def create_category(store_id: str, payload: CategoryCreate, ctx: TenantDep
 )
 async def categories(store_id: str, ctx: TenantDep):
     from uuid import UUID
+
     from app.common.scope_cache import CATALOG, scope_read
     try:
         UUID(store_id)
@@ -234,8 +266,10 @@ async def store_products(
     category: str | None = None,
     page: int = 1,
     page_size: int = 50,
+    include_deleted: bool = False,
 ):
     from uuid import UUID
+
     from app.common.scope_cache import CATALOG, scope_read
     try:
         UUID(store_id)
@@ -253,6 +287,9 @@ async def store_products(
             "category": category or "",
             "page": page,
             "page_size": page_size,
+            # The deleted tab asks for the hidden rows, so it needs its own
+            # cache entry.
+            "include_deleted": include_deleted,
         },
         ttl=60,
         fetch=lambda: bridge.get_store_products(
@@ -262,6 +299,7 @@ async def store_products(
             category=category,
             page=page,
             page_size=page_size,
+            include_deleted=include_deleted,
         ),
     )
     from app.billing.limits import product_limit_for_tenant
@@ -334,6 +372,11 @@ async def update_store_product(store_id: str, product_id: str, payload: StorePro
     except ValueError as e:
         if str(e) == "store_not_found":
             raise HTTPException(status_code=404, detail="Store not found")
+        if str(e) == "product_deleted":
+            raise HTTPException(
+                status_code=400,
+                detail="This product was removed from this store. Restore it before editing.",
+            )
         raise HTTPException(status_code=400, detail=str(e))
     if not result:
         raise HTTPException(status_code=404, detail="Product not found in this store")
@@ -348,7 +391,10 @@ async def update_store_product(store_id: str, product_id: str, payload: StorePro
 async def delete_store_product(store_id: str, product_id: str, ctx: TenantDep):
     try:
         await bridge.delete_store_product(
-            tenant_id=ctx.user.business_id, store_id=store_id, product_id=product_id
+            tenant_id=ctx.user.business_id,
+            store_id=store_id,
+            product_id=product_id,
+            actor_id=ctx.user.user_id,
         )
     except ValueError as e:
         if str(e) == "product_not_in_store":
@@ -356,7 +402,27 @@ async def delete_store_product(store_id: str, product_id: str, ctx: TenantDep):
         if str(e) == "has_reserved_stock":
             raise HTTPException(status_code=409, detail="Product has reserved stock and cannot be removed")
         raise HTTPException(status_code=400, detail=str(e))
-    return ok({"success": True})
+    return ok({"success": True, "deleted": True})
+
+
+@router.post(
+    "/{store_id}/products/{product_id}/restore",
+    response_model=DataResponse[SuccessResponse],
+    dependencies=[Depends(require_permission("inventory:write"))],
+)
+async def restore_store_product(store_id: str, product_id: str, ctx: TenantDep):
+    try:
+        await bridge.restore_store_product(
+            tenant_id=ctx.user.business_id,
+            store_id=store_id,
+            product_id=product_id,
+            actor_id=ctx.user.user_id,
+        )
+    except ValueError as e:
+        if str(e) == "product_not_in_store":
+            raise HTTPException(status_code=404, detail="Product not found in this store")
+        raise HTTPException(status_code=400, detail=str(e))
+    return ok({"success": True, "restored": True})
 
 
 @router.get(
@@ -371,6 +437,7 @@ async def download_product_qr(
     box_size: int | None = None,
 ):
     from fastapi.responses import RedirectResponse, Response
+
     from app.common.bridge import SIZE_PRESETS
 
     if box_size is not None:

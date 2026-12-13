@@ -76,6 +76,8 @@ class StoreProduct(StoreFlowBase):
     - active: Product is available in this store
     - inactive: Product is hidden in this store
     - discontinued: Product is no longer sold in this store
+    - deleted: Product was removed from this store and is hidden, but the
+      row stays so it can be restored with its stock
 
     Attributes:
         tenant_identifier: Reference to the tenant.
@@ -89,6 +91,7 @@ class StoreProduct(StoreFlowBase):
         reorder_point: Minimum stock level for alerts in this store.
         image_url: Store-specific product image URL.
         status: Product status within this store.
+        deleted_at: When the product was removed from this store.
         extra_metadata: Additional store-specific product data as JSON.
     """
 
@@ -111,6 +114,7 @@ class StoreProduct(StoreFlowBase):
     reorder_point: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="active")
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     auto_calc_tax: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     extra_metadata: Mapped[dict | None] = mapped_column(
         "metadata", JSON, nullable=True, default=dict
