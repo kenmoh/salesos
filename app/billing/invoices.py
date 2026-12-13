@@ -17,7 +17,8 @@ from uuid import UUID, uuid4
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.common import flutterwave_service
+from app.common import flutterwave_service, paystack_service
+from app.core.config import settings
 from app.billing.models import (
     BillingFeeLedger,
     BillingInvoice,
@@ -334,9 +335,9 @@ async def create_billing_settlement_link(
     tenant_id: UUID,
     actor_id: str,
 ) -> dict:
-    """Create a Flutterwave link to clear the tenant's accrued billing debt.
+    """Create a hosted link to clear the tenant's accrued billing debt.
 
-    The Flutterwave webhook (intent type ``billing_settlement``) applies the
+    The provider webhook (intent type ``billing_settlement``) applies the
     amount captured by this payment intent to the tenant's accrued debt.
     """
     import re
@@ -351,6 +352,7 @@ async def create_billing_settlement_link(
         raise ValueError("nothing_pending")
 
     total = money(sub.accrued_debt)
+    provider = settings.billing_payment_provider
 
     sdb = _get_sdb("payments")
     async with sdb.session() as pay_session:
@@ -374,7 +376,12 @@ async def create_billing_settlement_link(
                 metadata = json.loads(open_intent.intent_metadata or "{}")
             except (TypeError, ValueError):
                 metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+            if metadata.get("provider") in {"paystack", "flutterwave"}:
+                provider = metadata["provider"]
             metadata["type"] = "billing_settlement"
+            metadata["provider"] = provider
             metadata["tenant_id"] = str(tenant_id)
             open_intent.amount = float(total)
             open_intent.gateway_reference = tx_ref
@@ -395,12 +402,13 @@ async def create_billing_settlement_link(
                 gateway_reference=tx_ref,
                 intent_metadata=json.dumps({
                     "type": "billing_settlement",
+                    "provider": provider,
                     "tenant_id": str(tenant_id),
                     "created_by": actor_id,
                 }),
             )
 
-    # Owner email for the Flutterwave customer receipt.
+    # Owner email for the selected provider's receipt.
     owner_email = None
     async with _get_sdb("identity").session() as id_session:
         actor_user = await _get_user(id_session, UUID(actor_id))
@@ -413,13 +421,27 @@ async def create_billing_settlement_link(
             await create_intent(pay_session, intent)
         await pay_session.commit()
 
-    link_result = await flutterwave_service.create_payment_link(
-        amount=total,
-        tx_ref=tx_ref,
-        customer_email=owner_email or "settlements@storeflow.ng",
-        title="Clear Billing Debt",
-        meta={"tenant_id": str(tenant_id), "intent_id": str(intent.id)},
-    )
+    metadata = {
+        "type": "billing_settlement",
+        "provider": provider,
+        "tenant_id": str(tenant_id),
+        "intent_id": str(intent.id),
+    }
+    if provider == "paystack":
+        link_result = await paystack_service.create_payment_link(
+            amount=total,
+            tx_ref=tx_ref,
+            customer_email=owner_email or "settlements@storeflow.ng",
+            meta=metadata,
+        )
+    else:
+        link_result = await flutterwave_service.create_payment_link(
+            amount=total,
+            tx_ref=tx_ref,
+            customer_email=owner_email or "settlements@storeflow.ng",
+            title="Clear Billing Debt",
+            meta=metadata,
+        )
 
     async with sdb.session() as pay_session:
         row = (
@@ -446,9 +468,9 @@ async def create_wallet_funding_link(
     actor_id: str,
     amount: Decimal,
 ) -> dict:
-    """Create a Flutterwave link to fund the tenant's wallet.
+    """Create a hosted link to fund the tenant's wallet.
 
-    The Flutterwave webhook (intent type ``wallet_funding``) credits the
+    The provider webhook (intent type ``wallet_funding``) credits the
     wallet on confirmation.
     """
     import re
@@ -461,6 +483,7 @@ async def create_wallet_funding_link(
     total = money(amount)
     if total <= 0:
         raise ValueError("amount_must_be_positive")
+    provider = settings.billing_payment_provider
 
     sdb = _get_sdb("payments")
     async with sdb.session() as pay_session:
@@ -484,7 +507,12 @@ async def create_wallet_funding_link(
                 metadata = json.loads(open_intent.intent_metadata or "{}")
             except (TypeError, ValueError):
                 metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+            if metadata.get("provider") in {"paystack", "flutterwave"}:
+                provider = metadata["provider"]
             metadata["type"] = "wallet_funding"
+            metadata["provider"] = provider
             metadata["tenant_id"] = str(tenant_id)
             open_intent.amount = float(total)
             open_intent.gateway_reference = tx_ref
@@ -505,6 +533,7 @@ async def create_wallet_funding_link(
                 gateway_reference=tx_ref,
                 intent_metadata=json.dumps({
                     "type": "wallet_funding",
+                    "provider": provider,
                     "tenant_id": str(tenant_id),
                     "created_by": actor_id,
                 }),
@@ -522,13 +551,27 @@ async def create_wallet_funding_link(
             await create_intent(pay_session, intent)
         await pay_session.commit()
 
-    link_result = await flutterwave_service.create_payment_link(
-        amount=total,
-        tx_ref=tx_ref,
-        customer_email=owner_email or "settlements@storeflow.ng",
-        title="Fund Wallet",
-        meta={"tenant_id": str(tenant_id), "intent_id": str(intent.id)},
-    )
+    metadata = {
+        "type": "wallet_funding",
+        "provider": provider,
+        "tenant_id": str(tenant_id),
+        "intent_id": str(intent.id),
+    }
+    if provider == "paystack":
+        link_result = await paystack_service.create_payment_link(
+            amount=total,
+            tx_ref=tx_ref,
+            customer_email=owner_email or "settlements@storeflow.ng",
+            meta=metadata,
+        )
+    else:
+        link_result = await flutterwave_service.create_payment_link(
+            amount=total,
+            tx_ref=tx_ref,
+            customer_email=owner_email or "settlements@storeflow.ng",
+            title="Fund Wallet",
+            meta=metadata,
+        )
 
     async with sdb.session() as pay_session:
         row = (

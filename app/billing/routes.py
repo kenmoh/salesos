@@ -483,8 +483,10 @@ async def tenant_upgrade_pay(payload: UpgradeRequest, ctx: DbTenantDep):
     import re
     from uuid import uuid4
 
-    from app.common import flutterwave_service
+    from app.common import flutterwave_service, paystack_service
+    from app.core.config import settings
 
+    provider = settings.billing_payment_provider
     sdb = _get_sdb("payments")
     async with sdb.session() as pay_session:
         open_intent = (
@@ -497,6 +499,14 @@ async def tenant_upgrade_pay(payload: UpgradeRequest, ctx: DbTenantDep):
             )
         ).scalar_one_or_none()
         if open_intent:
+            try:
+                previous_metadata = json.loads(open_intent.intent_metadata or "{}")
+            except (TypeError, ValueError):
+                previous_metadata = {}
+            if not isinstance(previous_metadata, dict):
+                previous_metadata = {}
+            if previous_metadata.get("provider") in {"paystack", "flutterwave"}:
+                provider = previous_metadata["provider"]
             base_ref = re.sub(r"-R\d+$", "", open_intent.gateway_reference)
             attempt = re.search(r"-R(\d+)$", open_intent.gateway_reference)
             n = int(attempt.group(1)) + 1 if attempt else 1
@@ -505,6 +515,7 @@ async def tenant_upgrade_pay(payload: UpgradeRequest, ctx: DbTenantDep):
             open_intent.gateway_reference = tx_ref
             open_intent.intent_metadata = json.dumps({
                 "type": "plan_upgrade",
+                "provider": provider,
                 "tenant_id": str(tenant_id),
                 "plan_id": str(plan.id),
                 "plan_slug": plan.slug,
@@ -529,6 +540,7 @@ async def tenant_upgrade_pay(payload: UpgradeRequest, ctx: DbTenantDep):
                 gateway_reference=tx_ref,
                 intent_metadata=json.dumps({
                     "type": "plan_upgrade",
+                    "provider": provider,
                     "tenant_id": str(tenant_id),
                     "plan_id": str(plan.id),
                     "plan_slug": plan.slug,
@@ -549,20 +561,35 @@ async def tenant_upgrade_pay(payload: UpgradeRequest, ctx: DbTenantDep):
         actor_user = await _get_user(id_session, _UUID(ctx.user.user_id))
         owner_email = actor_user.email if actor_user else None
 
-    link = await flutterwave_service.create_payment_link(
-        amount=amount,
-        tx_ref=tx_ref,
-        customer_email=owner_email or "billing@storeflow.ng",
-        title=f"Upgrade to {plan.name}",
-        meta={"tenant_id": str(tenant_id), "intent_id": intent_id},
-    )
+    metadata = {
+        "type": "plan_upgrade",
+        "provider": provider,
+        "tenant_id": str(tenant_id),
+        "intent_id": intent_id,
+    }
+    if provider == "paystack":
+        link_result = await paystack_service.create_payment_link(
+            amount=amount,
+            tx_ref=tx_ref,
+            customer_email=owner_email or "billing@storeflow.ng",
+            meta=metadata,
+        )
+    else:
+        link_result = await flutterwave_service.create_payment_link(
+            amount=amount,
+            tx_ref=tx_ref,
+            customer_email=owner_email or "billing@storeflow.ng",
+            title=f"Upgrade to {plan.name}",
+            meta=metadata,
+        )
+    link = link_result["link"]
     async with sdb.session() as pay_session:
         row = (
             await pay_session.execute(select(PaymentIntent).where(PaymentIntent.id == _UUID(intent_id)))
         ).scalar_one()
-        row.authorization_url = link["link"]
+        row.authorization_url = link
         await pay_session.commit()
-    return ok({"status": "pending", "link": link["link"], "amount": float(amount), "intent_id": intent_id})
+    return ok({"status": "pending", "link": link, "amount": float(amount), "intent_id": intent_id})
 
 
 @tenant_billing_router.patch(

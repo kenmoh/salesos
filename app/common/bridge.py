@@ -9441,9 +9441,13 @@ async def confirm_billing_settlement(
 
     sdb = _get_sdb("payments")
     async with sdb.session() as session:
-        intent = await get_intent_by_id(session, UUID(intent_id))
+        intent = await get_intent_by_id(
+            session, UUID(intent_id), for_update=True
+        )
         if not intent:
             raise ValueError("intent_not_found")
+        if intent.status != "pending":
+            return {"duplicate": True}
 
         metadata = {}
         try:
@@ -9488,9 +9492,13 @@ async def confirm_wallet_funding(
 
     sdb = _get_sdb("payments")
     async with sdb.session() as session:
-        intent = await get_intent_by_id(session, UUID(intent_id))
+        intent = await get_intent_by_id(
+            session, UUID(intent_id), for_update=True
+        )
         if not intent:
             raise ValueError("intent_not_found")
+        if intent.status != "pending":
+            return {"duplicate": True}
 
         metadata = {}
         try:
@@ -9512,7 +9520,7 @@ async def confirm_wallet_funding(
             amount=amount,
             entry_type="funding",
             gateway_reference=intent.gateway_reference,
-            description=f"Wallet funding via Flutterwave - {intent.gateway_reference}",
+            description=f"Wallet funding via payment gateway - {intent.gateway_reference}",
         )
 
         await session.commit()
@@ -9535,9 +9543,13 @@ async def confirm_plan_upgrade(
 
     sdb = _get_sdb("payments")
     async with sdb.session() as session:
-        intent = await get_intent_by_id(session, UUID(intent_id))
+        intent = await get_intent_by_id(
+            session, UUID(intent_id), for_update=True
+        )
         if not intent:
             raise ValueError("intent_not_found")
+        if intent.status != "pending":
+            return {"duplicate": True}
 
         metadata = {}
         try:

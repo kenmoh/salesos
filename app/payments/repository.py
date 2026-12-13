@@ -49,7 +49,12 @@ async def get_intent_by_reference(session: AsyncSession, reference: str) -> Paym
     return result.scalar_one_or_none()
 
 
-async def get_intent_by_id(session: AsyncSession, intent_id: UUID) -> PaymentIntent | None:
+async def get_intent_by_id(
+    session: AsyncSession,
+    intent_id: UUID,
+    *,
+    for_update: bool = False,
+) -> PaymentIntent | None:
     """Retrieve a payment intent by its unique identifier.
 
     Args:
@@ -59,7 +64,10 @@ async def get_intent_by_id(session: AsyncSession, intent_id: UUID) -> PaymentInt
     Returns:
         The matching PaymentIntent, or None if not found.
     """
-    result = await session.execute(select(PaymentIntent).where(PaymentIntent.id == intent_id))
+    statement = select(PaymentIntent).where(PaymentIntent.id == intent_id)
+    if for_update:
+        statement = statement.with_for_update()
+    result = await session.execute(statement)
     return result.scalar_one_or_none()
 
 

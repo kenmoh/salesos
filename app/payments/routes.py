@@ -1,6 +1,6 @@
 import json
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
@@ -28,7 +28,7 @@ from app.auth.schemas.responses import (
 import app.common.bridge as bridge
 from app.common.bridge import _get_sdb
 from app.payments.schemas import SwitchMethodRequest
-from app.common import flutterwave_service
+from app.common import flutterwave_service, paystack_service
 
 
 class CashPayment(BaseModel):
@@ -576,24 +576,8 @@ async def flutterwave_webhook(request: Request, verif_hash: str = Header(default
     data = payload.get("data", {})
     event_id = data.get("id") or data.get("flw_ref") or data.get("reference", "")
 
-    if event_id:
-        from sqlalchemy import text
-        from app.common.bridge import _get_shared_engine
-        from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
-        engine = _get_shared_engine()
-        factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
-
-        async with factory() as session:
-            async with session.begin():
-                existing = await session.execute(
-                    text("""
-                        SELECT 1 FROM webhook_logs
-                        WHERE event_id = :event_id AND event_type = :event_type
-                    """),
-                    {"event_id": str(event_id), "event_type": event},
-                )
-            if existing.scalar_one_or_none() is not None:
-                return ok({"received": True, "duplicate": True})
+    if event_id and await _webhook_event_exists(event, str(event_id)):
+        return ok({"received": True, "duplicate": True})
 
     if event == "charge.completed":
         tx_ref = data.get("tx_ref", "")
@@ -642,6 +626,39 @@ async def flutterwave_webhook(request: Request, verif_hash: str = Header(default
                 intent_meta = json.loads(resolved_intent.intent_metadata or "{}")
             except (TypeError, ValueError):
                 intent_meta = {}
+            if not isinstance(intent_meta, dict):
+                intent_meta = {}
+
+            billing_intent_types = {
+                "billing_settlement",
+                "plan_upgrade",
+                "wallet_funding",
+            }
+            if intent_meta.get("type") in billing_intent_types:
+                if intent_meta.get("provider") != "flutterwave":
+                    return ok({"received": True, "ignored": True})
+                try:
+                    verified = await flutterwave_service.verify_transaction(
+                        tx_ref=resolved_intent.gateway_reference
+                    )
+                    verified_amount = Decimal(str(verified.get("amount")))
+                except (
+                    flutterwave_service.FlutterwaveError,
+                    InvalidOperation,
+                    TypeError,
+                    ValueError,
+                ):
+                    return ok({"received": True, "confirmed": False})
+                if (
+                    verified.get("status") != "successful"
+                    or verified.get("tx_ref") != resolved_intent.gateway_reference
+                    or verified.get("currency") != "NGN"
+                    or resolved_intent.currency != "NGN"
+                    or not verified_amount.is_finite()
+                    or verified_amount != Decimal(str(resolved_intent.amount))
+                ):
+                    return ok({"received": True, "confirmed": False})
+                data = verified
 
             # Billing settlement flow: clear accrued billing debt.
             is_billing_settlement = intent_meta.get("type") == "billing_settlement"
@@ -731,6 +748,17 @@ async def flutterwave_webhook(request: Request, verif_hash: str = Header(default
                 async with sdb.session() as session:
                     intent = await session.get(PaymentIntent, UUID(intent_id))
                     if intent:
+                        try:
+                            intent_metadata = json.loads(
+                                intent.intent_metadata or "{}"
+                            )
+                        except (TypeError, ValueError):
+                            intent_metadata = {}
+                        if (
+                            not isinstance(intent_metadata, dict)
+                            or intent_metadata.get("provider") != "flutterwave"
+                        ):
+                            return ok({"received": True, "ignored": True})
                         intent.status = "failed"
                         await session.commit()
             except Exception:
@@ -777,6 +805,152 @@ async def flutterwave_webhook(request: Request, verif_hash: str = Header(default
         logger.warning("Transfer failed: reference=%s", reference)
 
     return ok({"received": True})
+
+
+async def _webhook_event_exists(event: str, event_id: str) -> bool:
+    """Return whether a provider event has already been processed."""
+    from sqlalchemy import text
+    from app.common.bridge import _get_shared_engine
+    from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+
+    if not event_id:
+        return False
+    engine = _get_shared_engine()
+    factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with factory() as session:
+        result = await session.execute(
+            text(
+                "SELECT 1 FROM webhook_logs "
+                "WHERE event_type = :event_type AND event_id = :event_id LIMIT 1"
+            ),
+            {"event_type": event, "event_id": str(event_id)},
+        )
+        return result.scalar_one_or_none() is not None
+
+
+@webhook_router.post("/webhook/paystack", include_in_schema=False)
+async def paystack_webhook(
+    request: Request,
+    signature: str = Header(default="", alias="paystack-signature"),
+    legacy_signature: str = Header(default="", alias="x-paystack-signature"),
+):
+    """Verify a Paystack charge and settle its matching billing intent."""
+    body = await request.body()
+    if not paystack_service.verify_webhook_signature(
+        body, signature, legacy_signature
+    ):
+        raise HTTPException(status_code=401, detail="Invalid Paystack signature")
+
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid webhook payload") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+        raise HTTPException(status_code=400, detail="Invalid webhook payload")
+
+    event = payload.get("event")
+    if not isinstance(event, str):
+        raise HTTPException(status_code=400, detail="Invalid webhook event")
+    data = payload["data"]
+    event_id = str(data.get("id") or data.get("reference") or "")
+    if event_id and await _webhook_event_exists(event, event_id):
+        return ok({"received": True, "duplicate": True})
+
+    if event == "charge.failed":
+        if event_id:
+            await _log_webhook_event(event, event_id, payload)
+        return ok({"received": True, "failed": True})
+    if event != "charge.success":
+        return ok({"received": True, "ignored": True})
+
+    reference = data.get("reference")
+    if not isinstance(reference, str) or not reference:
+        raise HTTPException(status_code=400, detail="Missing transaction reference")
+
+    try:
+        verified = await paystack_service.verify_transaction(reference=reference)
+    except paystack_service.PaystackError as exc:
+        raise HTTPException(
+            status_code=502, detail="Unable to verify Paystack transaction"
+        ) from exc
+
+    if (
+        verified.get("status") != "success"
+        or verified.get("reference") != reference
+        or verified.get("currency") != "NGN"
+    ):
+        raise HTTPException(status_code=400, detail="Paystack transaction mismatch")
+
+    from app.payments.repository import get_intent_by_reference
+
+    sdb = _get_sdb("payments")
+    async with sdb.session() as session:
+        intent = await get_intent_by_reference(session, reference)
+
+    if intent is None:
+        return ok({"received": True, "ignored": True})
+    if intent.status != "pending":
+        if event_id:
+            await _log_webhook_event(event, event_id, payload)
+        return ok({"received": True, "duplicate": True})
+
+    try:
+        intent_metadata = json.loads(intent.intent_metadata or "{}")
+    except (TypeError, ValueError):
+        intent_metadata = {}
+    if not isinstance(intent_metadata, dict):
+        intent_metadata = {}
+    intent_type = intent_metadata.get("type")
+    if (
+        intent_metadata.get("provider") != "paystack"
+        or intent_type
+        not in {"plan_upgrade", "billing_settlement", "wallet_funding"}
+    ):
+        return ok({"received": True, "ignored": True})
+
+    try:
+        expected_amount = paystack_service.amount_to_minor_units(
+            Decimal(str(intent.amount))
+        )
+        verified_amount = Decimal(str(verified.get("amount")))
+    except (paystack_service.PaystackError, InvalidOperation, TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Paystack amount mismatch")
+    if (
+        intent.currency != "NGN"
+        or not verified_amount.is_finite()
+        or verified_amount != verified_amount.to_integral_value()
+        or int(verified_amount) != expected_amount
+    ):
+        raise HTTPException(status_code=400, detail="Paystack amount or currency mismatch")
+
+    confirmer = {
+        "plan_upgrade": bridge.confirm_plan_upgrade,
+        "billing_settlement": bridge.confirm_billing_settlement,
+        "wallet_funding": bridge.confirm_wallet_funding,
+    }[intent_type]
+    try:
+        result = await confirmer(
+            business_id=str(intent.tenant_id),
+            intent_id=str(intent.id),
+            gateway_data=verified,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409, detail="Payment intent could not be settled"
+        ) from exc
+
+    if event_id:
+        await _log_webhook_event(event, event_id, payload)
+    duplicate = isinstance(result, dict) and bool(result.get("duplicate"))
+    return ok(
+        {
+            "received": True,
+            "confirmed": not duplicate,
+            "duplicate": duplicate,
+            "intent_type": intent_type,
+        }
+    )
 
 
 async def _log_webhook_event(event: str, event_id: str, payload: dict) -> None:
@@ -826,6 +1000,7 @@ async def _log_webhook_event(event: str, event_id: str, payload: dict) -> None:
 async def reconcile_plan_upgrade(ctx: TenantDep, tx_ref: str = Body(default="", embed=True)):
     """Manually confirm a paid plan upgrade whose webhook never arrived."""
     from uuid import UUID as _UUID
+    from sqlalchemy import select
     from app.common.bridge import confirm_plan_upgrade
     from app.payments.models import PaymentIntent
 
@@ -851,30 +1026,77 @@ async def reconcile_plan_upgrade(ctx: TenantDep, tx_ref: str = Body(default="", 
             intent_meta = json.loads(intent.intent_metadata or "{}")
         except (TypeError, ValueError):
             intent_meta = {}
-        if intent_meta.get("type") != "plan_upgrade":
-            raise HTTPException(status_code=400, detail="This reference is not a plan upgrade")
+        if not isinstance(intent_meta, dict):
+            intent_meta = {}
+        provider = intent_meta.get("provider")
+        if intent_meta.get("type") != "plan_upgrade" or provider not in {
+            "paystack",
+            "flutterwave",
+        }:
+            raise HTTPException(
+                status_code=400,
+                detail="This reference is not a supported plan upgrade",
+            )
         tx_ref = intent.gateway_reference
 
-    try:
-        tx_data = await flutterwave_service.verify_transaction(tx_ref=tx_ref)
-    except flutterwave_service.FlutterwaveError as e:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Flutterwave has not marked this transaction successful: {e}",
+    if provider == "paystack":
+        try:
+            tx_data = await paystack_service.verify_transaction(reference=tx_ref)
+            expected_amount = paystack_service.amount_to_minor_units(
+                Decimal(str(intent.amount))
+            )
+            charged_amount = Decimal(str(tx_data.get("amount")))
+        except (
+            paystack_service.PaystackError,
+            InvalidOperation,
+            TypeError,
+            ValueError,
+        ) as exc:
+            raise HTTPException(status_code=409, detail="Amount mismatch") from exc
+        valid_transaction = (
+            tx_data.get("status") == "success"
+            and tx_data.get("reference") == tx_ref
+            and tx_data.get("currency") == "NGN"
+            and intent.currency == "NGN"
+            and charged_amount.is_finite()
+            and charged_amount == charged_amount.to_integral_value()
+            and int(charged_amount) == expected_amount
         )
-    charged = float(tx_data.get("amount") or 0)
-    if charged + 0.01 < float(intent.amount):
-        raise HTTPException(status_code=409, detail="Amount mismatch")
+    else:
+        try:
+            tx_data = await flutterwave_service.verify_transaction(tx_ref=tx_ref)
+            charged_amount = Decimal(str(tx_data.get("amount")))
+        except (
+            flutterwave_service.FlutterwaveError,
+            InvalidOperation,
+            TypeError,
+            ValueError,
+        ) as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Flutterwave has not marked this transaction successful",
+            ) from exc
+        valid_transaction = (
+            tx_data.get("status") == "successful"
+            and tx_data.get("tx_ref") == tx_ref
+            and tx_data.get("currency") == "NGN"
+            and intent.currency == "NGN"
+            and charged_amount.is_finite()
+            and charged_amount == Decimal(str(intent.amount))
+        )
+    if not valid_transaction:
+        raise HTTPException(status_code=409, detail="Payment transaction mismatch")
 
     result = await confirm_plan_upgrade(
         business_id=ctx.user.business_id,
         intent_id=str(intent.id),
         gateway_data={
             "source": "manual_reconcile",
-            "tx_ref": tx_ref,
-            "flw_ref": tx_data.get("flw_ref"),
-            "flw_id": tx_data.get("id"),
+            "reference": tx_data.get("reference") or tx_data.get("tx_ref"),
+            "id": tx_data.get("id"),
             "status": tx_data.get("status"),
+            "amount": tx_data.get("amount"),
+            "currency": tx_data.get("currency"),
         },
     )
     return ok({"activated": True, "intent_id": str(intent.id), **result})
@@ -888,21 +1110,24 @@ async def payment_callback(
     status: str = "",
     tx_ref: str = "",
     transaction_id: str = "",
+    reference: str = "",
+    trxref: str = "",
 ):
     """Browser landing page after a hosted payment completes.
 
-    The webhook, not this page, confirms the payment — Flutterwave appends
-    `status`/`tx_ref`/`transaction_id` to the redirect, and those say what
-    happened. The intent behind the tx_ref supplies the amount and what the
-    payment was standing for, so the page can show a real receipt rather
-    than a bare "thanks".
+    The page displays the local intent state or verifies the provider's status
+    for a pending intent. Only the provider webhook settles the billing effect.
     """
+    from html import escape
     from sqlalchemy import select
+    from urllib.parse import urlencode
 
     from app.common.bridge import _get_sdb
     from app.payments.models import PaymentIntent
 
-    display_status = (status or "").lower() or "unknown"
+    tx_ref = (tx_ref or reference or trxref or "").strip()
+    query_status = (status or "").lower()
+    display_status = query_status or "unknown"
     paid_amount = None
     paid_for = None
     paid_currency = None
@@ -932,12 +1157,92 @@ async def payment_callback(
                         paid_currency = None
                 try:
                     metadata = json.loads(row.intent_metadata or "{}")
-                    if metadata.get("type") == "settlement":
-                        paid_for = "Clear outstanding settlement"
-                    else:
-                        paid_for = "Purchase"
                 except (TypeError, ValueError):
-                    pass
+                    metadata = {}
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                intent_type = metadata.get("type")
+                paid_for = {
+                    "billing_settlement": "Clear accrued billing debt",
+                    "plan_upgrade": "Subscription plan upgrade",
+                    "wallet_funding": "Wallet funding",
+                }.get(intent_type, "Purchase")
+
+                if intent_type in {
+                    "billing_settlement",
+                    "plan_upgrade",
+                    "wallet_funding",
+                } and metadata.get("provider") in {"paystack", "flutterwave"}:
+                    if row.status == "completed":
+                        display_status = "successful"
+                    elif row.status == "failed":
+                        display_status = "failed"
+                    elif row.status == "expired":
+                        display_status = "cancelled"
+                    elif row.status == "pending":
+                        display_status = "pending"
+                        provider = metadata["provider"]
+                        try:
+                            if provider == "paystack":
+                                verified = await paystack_service.verify_transaction(
+                                    reference=tx_ref
+                                )
+                                verified_amount = Decimal(str(verified.get("amount")))
+                                amount_matches = (
+                                    verified_amount.is_finite()
+                                    and verified_amount
+                                    == verified_amount.to_integral_value()
+                                    and int(verified_amount)
+                                    == paystack_service.amount_to_minor_units(
+                                        Decimal(str(row.amount))
+                                    )
+                                )
+                                reference_matches = (
+                                    verified.get("reference") == tx_ref
+                                )
+                                currency_matches = (
+                                    verified.get("currency") == "NGN"
+                                    and row.currency == "NGN"
+                                )
+                                if (
+                                    verified.get("status") == "success"
+                                    and reference_matches
+                                    and currency_matches
+                                    and amount_matches
+                                ):
+                                    display_status = "processing"
+                                elif verified.get("status") in {
+                                    "failed",
+                                    "abandoned",
+                                } and reference_matches:
+                                    display_status = (
+                                        "cancelled"
+                                        if verified.get("status") == "abandoned"
+                                        else "failed"
+                                    )
+                            else:
+                                verified = await flutterwave_service.verify_transaction(
+                                    tx_ref=tx_ref
+                                )
+                                verified_amount = Decimal(str(verified.get("amount")))
+                                if (
+                                    verified.get("status") == "successful"
+                                    and verified.get("tx_ref") == tx_ref
+                                    and verified.get("currency") == "NGN"
+                                    and row.currency == "NGN"
+                                    and verified_amount == Decimal(str(row.amount))
+                                ):
+                                    display_status = "processing"
+                        except (
+                            flutterwave_service.FlutterwaveError,
+                            paystack_service.PaystackError,
+                            InvalidOperation,
+                            TypeError,
+                            ValueError,
+                        ):
+                            pass
+            elif reference or trxref:
+                display_status = "unknown"
         except Exception:
             pass  # the page degrades to "amount unknown" without the intent
 
@@ -962,6 +1267,20 @@ async def payment_callback(
             "Payment failed",
             "Nothing was charged. Try another method in the app.",
         )
+    elif display_status == "processing":
+        badge, color, headline, sub = (
+            "…",
+            "#2563EB",
+            "Payment received",
+            "Your payment is confirmed by the provider. Your account is being updated.",
+        )
+    elif display_status == "pending":
+        badge, color, headline, sub = (
+            "…",
+            "#D97706",
+            "Payment pending",
+            "We are waiting for confirmation. Your app will update when the payment is settled.",
+        )
     else:
         badge, color, headline, sub = (
             "?",
@@ -970,17 +1289,21 @@ async def payment_callback(
             "If you completed the payment, the app will reflect it shortly.",
         )
 
-    deep_link = f"sellmoh://payment/callback?tx_ref={tx_ref}&status={status}"
+    deep_link = "sellmoh://payment/callback?" + urlencode(
+        {"tx_ref": tx_ref, "status": display_status}
+    )
+    deep_link = escape(deep_link, quote=True)
     amount_html = (
         f"<div class='amount'>{format_money(paid_amount, paid_currency, decimals=2)}</div>"
         if paid_amount is not None
         else ""
     )
     purpose_html = (
-        f"<div class='purpose'>{paid_for}</div>" if paid_for else ""
+        f"<div class='purpose'>{escape(paid_for, quote=True)}</div>" if paid_for else ""
     )
+    displayed_reference = escape(tx_ref or transaction_id or "—", quote=True)
     ref_html = (
-        f"<div class='ref'>Ref · {tx_ref or transaction_id or '—'}</div>"
+        f"<div class='ref'>Ref · {displayed_reference}</div>"
         if (tx_ref or transaction_id)
         else ""
     )

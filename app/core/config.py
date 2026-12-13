@@ -108,12 +108,23 @@ class ApiSettings(BaseSettings):
     flutterwave_base_url: str = Field(
         default="https://api.flutterwave.com/v3", alias="FLUTTERWAVE_BASE_URL"
     )
-    # Where the browser lands after a hosted payment completes; the webhook
-    # carries the real confirmation, so this page only needs to say so.
+    paystack_secret_key: str = Field(default="", alias="PAYSTACK_SECRET_KEY")
+    paystack_webhook_signing_secret: str = Field(
+        default="", alias="PAYSTACK_WEBHOOK_SIGNING_SECRET"
+    )
+    paystack_base_url: str = Field(
+        default="https://api.paystack.co", alias="PAYSTACK_BASE_URL"
+    )
+    billing_payment_provider: Literal["paystack", "flutterwave"] = Field(
+        default="paystack", alias="BILLING_PAYMENT_PROVIDER"
+    )
+    # Where the browser lands after a hosted payment completes. The callback
+    # page displays status; provider webhooks settle the billing effect.
     # NOTE: must include the /api/v1 prefix — the callback route lives on
     # the API, so `…/payment/callback` without it answers 404 JSON.
     app_callback_url: str = Field(
-        default="https://salesos.fastapicloud.dev/api/v1/payment/callback"
+        default="https://salesos.fastapicloud.dev/api/v1/payment/callback",
+        alias="APP_CALLBACK_URL",
     )
 
     google_client_id: str = Field(default="", alias="GOOGLE_CLIENT_ID")
@@ -189,6 +200,10 @@ class ApiSettings(BaseSettings):
             missing.append("JWT_ACCESS_SECRET")
         if not self.jwt_refresh_secret:
             missing.append("JWT_REFRESH_SECRET")
+        if not self.paystack_secret_key:
+            missing.append("PAYSTACK_SECRET_KEY")
+        if not self.paystack_webhook_signing_secret:
+            missing.append("PAYSTACK_WEBHOOK_SIGNING_SECRET")
         if not self.flutterwave_secret_key:
             missing.append("FLW_SECRET_KEY")
         if not self.database_url or "localhost" in self.database_url:

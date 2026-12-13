@@ -2,6 +2,7 @@ import json
 
 from collections.abc import AsyncGenerator
 from datetime import datetime, timezone
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
@@ -192,6 +193,762 @@ async def test_flutterwave_webhook_is_available_at_configured_api_path():
     assert response.status_code == 401
 
 
+@pytest.mark.asyncio
+async def test_flutterwave_webhook_verifies_recorded_billing_provider():
+    from types import SimpleNamespace
+
+    reference = "SF-WALLET-FUND-FLW-123"
+    tenant_id = uuid4()
+    intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=tenant_id,
+        gateway_reference=reference,
+        amount=Decimal("125.50"),
+        currency="NGN",
+        status="pending",
+        intent_metadata=json.dumps(
+            {"type": "wallet_funding", "provider": "flutterwave"}
+        ),
+    )
+    query_result = MagicMock()
+    query_result.scalar_one_or_none.return_value = intent
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=query_result)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    database = MagicMock()
+    database.session.return_value = session
+    payload = {
+        "event": "charge.completed",
+        "data": {
+            "id": 456,
+            "tx_ref": reference,
+            "meta": {"intent_id": str(intent.id)},
+        },
+    }
+    verified = {
+        "status": "successful",
+        "tx_ref": reference,
+        "amount": 125.50,
+        "currency": "NGN",
+    }
+
+    with (
+        patch(
+            "app.payments.routes.flutterwave_service.verify_webhook_signature",
+            return_value=True,
+        ),
+        patch(
+            "app.payments.routes._webhook_event_exists",
+            new=AsyncMock(return_value=False),
+        ),
+        patch("app.payments.routes._get_sdb", return_value=database),
+        patch(
+            "app.payments.routes.flutterwave_service.verify_transaction",
+            new=AsyncMock(return_value=verified),
+        ) as verify_transaction,
+        patch(
+            "app.payments.routes.bridge.confirm_wallet_funding",
+            new=AsyncMock(),
+        ) as confirm_wallet_funding,
+        patch("app.payments.routes._log_webhook_event", new=AsyncMock()),
+    ):
+        response = await _post_flutterwave_webhook(payload)
+
+    assert response.status_code == 200
+    assert response.json()["data"]["confirmed"] is True
+    verify_transaction.assert_awaited_once_with(tx_ref=reference)
+    confirm_wallet_funding.assert_awaited_once_with(
+        business_id=str(tenant_id),
+        intent_id=str(intent.id),
+        gateway_data=verified,
+    )
+
+
+@pytest.mark.asyncio
+async def test_flutterwave_webhook_ignores_paystack_billing_intent():
+    from types import SimpleNamespace
+
+    reference = "SF-WALLET-FUND-PS-123"
+    intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=uuid4(),
+        gateway_reference=reference,
+        amount=Decimal("125.50"),
+        currency="NGN",
+        status="pending",
+        intent_metadata=json.dumps(
+            {"type": "wallet_funding", "provider": "paystack"}
+        ),
+    )
+    query_result = MagicMock()
+    query_result.scalar_one_or_none.return_value = intent
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=query_result)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    database = MagicMock()
+    database.session.return_value = session
+    payload = {
+        "event": "charge.completed",
+        "data": {
+            "id": 457,
+            "tx_ref": reference,
+            "meta": {"intent_id": str(intent.id)},
+        },
+    }
+
+    with (
+        patch(
+            "app.payments.routes.flutterwave_service.verify_webhook_signature",
+            return_value=True,
+        ),
+        patch(
+            "app.payments.routes._webhook_event_exists",
+            new=AsyncMock(return_value=False),
+        ),
+        patch("app.payments.routes._get_sdb", return_value=database),
+        patch(
+            "app.payments.routes.flutterwave_service.verify_transaction",
+            new=AsyncMock(),
+        ) as verify_transaction,
+        patch(
+            "app.payments.routes.bridge.confirm_wallet_funding",
+            new=AsyncMock(),
+        ) as confirm_wallet_funding,
+    ):
+        response = await _post_flutterwave_webhook(payload)
+
+    assert response.status_code == 200
+    assert response.json()["data"]["ignored"] is True
+    verify_transaction.assert_not_awaited()
+    confirm_wallet_funding.assert_not_awaited()
+
+
+def _paystack_webhook_app():
+    from app.payments.routes import webhook_router
+
+    application = FastAPI()
+    application.include_router(webhook_router, prefix="/api/v1")
+    return application
+
+
+async def _post_paystack_webhook(payload, signature="signed", legacy=False):
+    application = _paystack_webhook_app()
+    signature_header = (
+        "x-paystack-signature" if legacy else "paystack-signature"
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as client:
+        return await client.post(
+            "/api/v1/webhook/paystack",
+            json=payload,
+            headers={signature_header: signature},
+        )
+
+
+async def _post_flutterwave_webhook(payload, signature="signed"):
+    application = FastAPI()
+    from app.payments.routes import webhook_router
+
+    application.include_router(webhook_router, prefix="/api/v1")
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as client:
+        return await client.post(
+            "/api/v1/webhook/flutterwave",
+            json=payload,
+            headers={"verif-hash": signature},
+        )
+
+
+async def _get_payment_callback(**params):
+    application = _paystack_webhook_app()
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as client:
+        return await client.get("/api/v1/payment/callback", params=params)
+
+
+def _paystack_intent_session():
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    database = MagicMock()
+    database.session.return_value = session
+    return database
+
+
+def _paystack_charge_payload(reference="SF-WALLET-FUND-123", event="charge.success"):
+    return {
+        "event": event,
+        "data": {
+            "id": 12345,
+            "reference": reference,
+            "status": "success" if event == "charge.success" else "failed",
+            "amount": 12550,
+            "currency": "NGN",
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_paystack_webhook_is_available_at_configured_api_path():
+    with patch(
+        "app.payments.routes.paystack_service.verify_webhook_signature",
+        return_value=False,
+    ):
+        response = await _post_paystack_webhook(_paystack_charge_payload())
+
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_paystack_webhook_accepts_deprecated_signature_header():
+    payload = {"event": "subscription.create", "data": {"id": 12}}
+    with (
+        patch(
+            "app.payments.routes.paystack_service.verify_webhook_signature",
+            return_value=True,
+        ) as verify_signature,
+        patch(
+            "app.payments.routes._webhook_event_exists",
+            new=AsyncMock(return_value=False),
+        ),
+    ):
+        response = await _post_paystack_webhook(
+            payload, signature="legacy", legacy=True
+        )
+
+    assert response.status_code == 200
+    assert verify_signature.call_args.args[1:] == ("", "legacy")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("intent_type", "confirm_name"),
+    [
+        ("plan_upgrade", "confirm_plan_upgrade"),
+        ("billing_settlement", "confirm_billing_settlement"),
+        ("wallet_funding", "confirm_wallet_funding"),
+    ],
+)
+async def test_paystack_webhook_verifies_and_settles_matching_intent_once(
+    intent_type, confirm_name
+):
+    from types import SimpleNamespace
+
+    reference = "SF-BILLING-123"
+    tenant_id = uuid4()
+    intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=tenant_id,
+        gateway_reference=reference,
+        amount=Decimal("125.50"),
+        currency="NGN",
+        status="pending",
+        intent_metadata=json.dumps(
+            {"type": intent_type, "provider": "paystack"}
+        ),
+    )
+    payload = _paystack_charge_payload(reference)
+    verified = dict(payload["data"])
+    database = _paystack_intent_session()
+    confirmers = {
+        name: AsyncMock()
+        for name in (
+            "confirm_plan_upgrade",
+            "confirm_billing_settlement",
+            "confirm_wallet_funding",
+        )
+    }
+
+    with (
+        patch(
+            "app.payments.routes.paystack_service.verify_webhook_signature",
+            return_value=True,
+        ),
+        patch(
+            "app.payments.routes._webhook_event_exists",
+            new=AsyncMock(return_value=False),
+            create=True,
+        ),
+        patch(
+            "app.payments.routes.paystack_service.verify_transaction",
+            new=AsyncMock(return_value=verified),
+        ) as verify_transaction,
+        patch("app.payments.routes._get_sdb", return_value=database),
+        patch(
+            "app.payments.repository.get_intent_by_reference",
+            new=AsyncMock(return_value=intent),
+        ),
+        patch(
+            "app.payments.routes.bridge.confirm_plan_upgrade",
+            new=confirmers["confirm_plan_upgrade"],
+        ),
+        patch(
+            "app.payments.routes.bridge.confirm_billing_settlement",
+            new=confirmers["confirm_billing_settlement"],
+        ),
+        patch(
+            "app.payments.routes.bridge.confirm_wallet_funding",
+            new=confirmers["confirm_wallet_funding"],
+        ),
+        patch(
+            "app.payments.routes._log_webhook_event", new=AsyncMock()
+        ) as log_event,
+    ):
+        response = await _post_paystack_webhook(payload)
+
+    assert response.status_code == 200
+    assert response.json()["data"]["confirmed"] is True
+    verify_transaction.assert_awaited_once_with(reference=reference)
+    confirmers[confirm_name].assert_awaited_once_with(
+        business_id=str(tenant_id),
+        intent_id=str(intent.id),
+        gateway_data=verified,
+    )
+    for name, confirmer in confirmers.items():
+        if name != confirm_name:
+            confirmer.assert_not_awaited()
+    log_event.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verified_override",
+    [
+        {"status": "failed"},
+        {"reference": "SF-OTHER-123"},
+        {"amount": 12549},
+        {"currency": "USD"},
+    ],
+)
+async def test_paystack_webhook_rejects_mismatched_verified_transactions(
+    verified_override,
+):
+    from types import SimpleNamespace
+
+    reference = "SF-WALLET-FUND-123"
+    tenant_id = uuid4()
+    intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=tenant_id,
+        gateway_reference=reference,
+        amount=Decimal("125.50"),
+        currency="NGN",
+        status="pending",
+        intent_metadata=json.dumps(
+            {"type": "wallet_funding", "provider": "paystack"}
+        ),
+    )
+    verified = {**_paystack_charge_payload(reference)["data"], **verified_override}
+    database = _paystack_intent_session()
+    confirm_wallet_funding = AsyncMock()
+
+    with (
+        patch(
+            "app.payments.routes.paystack_service.verify_webhook_signature",
+            return_value=True,
+        ),
+        patch(
+            "app.payments.routes._webhook_event_exists",
+            new=AsyncMock(return_value=False),
+            create=True,
+        ),
+        patch(
+            "app.payments.routes.paystack_service.verify_transaction",
+            new=AsyncMock(return_value=verified),
+        ),
+        patch("app.payments.routes._get_sdb", return_value=database),
+        patch(
+            "app.payments.repository.get_intent_by_reference",
+            new=AsyncMock(return_value=intent),
+        ),
+        patch(
+            "app.payments.routes.bridge.confirm_wallet_funding",
+            new=confirm_wallet_funding,
+        ),
+    ):
+        response = await _post_paystack_webhook(
+            _paystack_charge_payload(reference)
+        )
+
+    assert response.status_code == 400
+    confirm_wallet_funding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_paystack_webhook_acknowledges_duplicate_without_reverification():
+    payload = _paystack_charge_payload()
+    with (
+        patch(
+            "app.payments.routes.paystack_service.verify_webhook_signature",
+            return_value=True,
+        ),
+        patch(
+            "app.payments.routes._webhook_event_exists",
+            new=AsyncMock(return_value=True),
+            create=True,
+        ),
+        patch(
+            "app.payments.routes.paystack_service.verify_transaction",
+            new=AsyncMock(),
+        ) as verify_transaction,
+        patch(
+            "app.payments.routes.bridge.confirm_wallet_funding",
+            new=AsyncMock(),
+        ) as confirm_wallet_funding,
+    ):
+        response = await _post_paystack_webhook(payload)
+
+    assert response.status_code == 200
+    assert response.json()["data"]["duplicate"] is True
+    verify_transaction.assert_not_awaited()
+    confirm_wallet_funding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_paystack_failed_event_does_not_verify_or_settle():
+    payload = _paystack_charge_payload(event="charge.failed")
+    with (
+        patch(
+            "app.payments.routes.paystack_service.verify_webhook_signature",
+            return_value=True,
+        ),
+        patch(
+            "app.payments.routes._webhook_event_exists",
+            new=AsyncMock(return_value=False),
+            create=True,
+        ),
+        patch(
+            "app.payments.routes.paystack_service.verify_transaction",
+            new=AsyncMock(),
+        ) as verify_transaction,
+        patch(
+            "app.payments.routes.bridge.confirm_wallet_funding",
+            new=AsyncMock(),
+        ) as confirm_wallet_funding,
+        patch(
+            "app.payments.routes._log_webhook_event", new=AsyncMock()
+        ) as log_event,
+    ):
+        response = await _post_paystack_webhook(payload)
+
+    assert response.status_code == 200
+    assert response.json()["data"]["failed"] is True
+    verify_transaction.assert_not_awaited()
+    confirm_wallet_funding.assert_not_awaited()
+    log_event.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_paystack_webhook_ignores_flutterwave_intent():
+    from types import SimpleNamespace
+
+    reference = "SF-WALLET-FUND-OLD"
+    intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=uuid4(),
+        gateway_reference=reference,
+        amount=Decimal("125.50"),
+        currency="NGN",
+        status="pending",
+        intent_metadata=json.dumps(
+            {"type": "wallet_funding", "provider": "flutterwave"}
+        ),
+    )
+    database = _paystack_intent_session()
+    confirm_wallet_funding = AsyncMock()
+
+    with (
+        patch(
+            "app.payments.routes.paystack_service.verify_webhook_signature",
+            return_value=True,
+        ),
+        patch(
+            "app.payments.routes._webhook_event_exists",
+            new=AsyncMock(return_value=False),
+            create=True,
+        ),
+        patch(
+            "app.payments.routes.paystack_service.verify_transaction",
+            new=AsyncMock(
+                return_value={
+                    "status": "success",
+                    "reference": reference,
+                    "amount": 12550,
+                    "currency": "NGN",
+                }
+            ),
+        ),
+        patch("app.payments.routes._get_sdb", return_value=database),
+        patch(
+            "app.payments.repository.get_intent_by_reference",
+            new=AsyncMock(return_value=intent),
+        ),
+        patch(
+            "app.payments.routes.bridge.confirm_wallet_funding",
+            new=confirm_wallet_funding,
+        ),
+    ):
+        response = await _post_paystack_webhook(
+            _paystack_charge_payload(reference)
+        )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["ignored"] is True
+    confirm_wallet_funding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_plan_upgrade_reconciliation_verifies_paystack_transaction():
+    from types import SimpleNamespace
+
+    from app.payments.routes import reconcile_plan_upgrade
+
+    tenant_id = uuid4()
+    reference = "SF-PLAN-UPGRADE-123"
+    intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=tenant_id,
+        gateway_reference=reference,
+        amount=Decimal("125.50"),
+        currency="NGN",
+        status="pending",
+        intent_metadata=json.dumps(
+            {"type": "plan_upgrade", "provider": "paystack"}
+        ),
+    )
+    query_result = MagicMock()
+    query_result.scalar_one_or_none.return_value = intent
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=query_result)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    database = MagicMock()
+    database.session.return_value = session
+    ctx = SimpleNamespace(user=SimpleNamespace(business_id=str(tenant_id)))
+    verified = {
+        "id": 12345,
+        "status": "success",
+        "reference": reference,
+        "amount": 12550,
+        "currency": "NGN",
+    }
+
+    with (
+        patch("app.payments.routes._get_sdb", return_value=database),
+        patch(
+            "app.payments.routes.paystack_service.verify_transaction",
+            new=AsyncMock(return_value=verified),
+        ) as verify_transaction,
+        patch(
+            "app.payments.routes.bridge.confirm_plan_upgrade",
+            new=AsyncMock(return_value={"activated": True}),
+        ) as confirm_plan_upgrade,
+    ):
+        await reconcile_plan_upgrade(ctx, tx_ref=reference)
+
+    verify_transaction.assert_awaited_once_with(reference=reference)
+    confirm_plan_upgrade.assert_awaited_once_with(
+        business_id=str(tenant_id),
+        intent_id=str(intent.id),
+        gateway_data={
+            "source": "manual_reconcile",
+            "reference": reference,
+            "id": 12345,
+            "status": "success",
+            "amount": 12550,
+            "currency": "NGN",
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_plan_upgrade_reconciliation_uses_recorded_flutterwave_provider():
+    from types import SimpleNamespace
+
+    from app.payments.routes import reconcile_plan_upgrade
+
+    tenant_id = uuid4()
+    reference = "SF-PLAN-UPGRADE-FLW-123"
+    intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=tenant_id,
+        gateway_reference=reference,
+        amount=Decimal("125.50"),
+        currency="NGN",
+        status="pending",
+        intent_metadata=json.dumps(
+            {"type": "plan_upgrade", "provider": "flutterwave"}
+        ),
+    )
+    query_result = MagicMock()
+    query_result.scalar_one_or_none.return_value = intent
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=query_result)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    database = MagicMock()
+    database.session.return_value = session
+    ctx = SimpleNamespace(user=SimpleNamespace(business_id=str(tenant_id)))
+    verified = {
+        "id": 12346,
+        "status": "successful",
+        "tx_ref": reference,
+        "amount": 125.50,
+        "currency": "NGN",
+    }
+
+    with (
+        patch("app.payments.routes._get_sdb", return_value=database),
+        patch(
+            "app.payments.routes.flutterwave_service.verify_transaction",
+            new=AsyncMock(return_value=verified),
+        ) as verify_transaction,
+        patch(
+            "app.payments.routes.paystack_service.verify_transaction",
+            new=AsyncMock(),
+        ) as paystack_verify,
+        patch(
+            "app.payments.routes.bridge.confirm_plan_upgrade",
+            new=AsyncMock(return_value={"activated": True}),
+        ) as confirm_plan_upgrade,
+    ):
+        await reconcile_plan_upgrade(ctx, tx_ref=reference)
+
+    verify_transaction.assert_awaited_once_with(tx_ref=reference)
+    paystack_verify.assert_not_awaited()
+    confirm_plan_upgrade.assert_awaited_once_with(
+        business_id=str(tenant_id),
+        intent_id=str(intent.id),
+        gateway_data={
+            "source": "manual_reconcile",
+            "reference": reference,
+            "id": 12346,
+            "status": "successful",
+            "amount": 125.50,
+            "currency": "NGN",
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_payment_callback_uses_paystack_reference_and_verified_status():
+    from types import SimpleNamespace
+
+    reference = "SF-WALLET-FUND-CALLBACK"
+    intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=uuid4(),
+        gateway_reference=reference,
+        amount=Decimal("125.50"),
+        currency="NGN",
+        status="pending",
+        intent_metadata=json.dumps(
+            {"type": "wallet_funding", "provider": "paystack"}
+        ),
+    )
+    query_result = MagicMock()
+    query_result.scalar_one_or_none.return_value = intent
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=query_result)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    database = MagicMock()
+    database.session.return_value = session
+
+    with (
+        patch("app.common.bridge._get_sdb", return_value=database),
+        patch(
+            "app.payments.routes.paystack_service.verify_transaction",
+            new=AsyncMock(
+                return_value={
+                    "status": "success",
+                    "reference": reference,
+                    "amount": 12550,
+                    "currency": "NGN",
+                }
+            ),
+        ) as verify_transaction,
+    ):
+        response = await _get_payment_callback(
+            reference=reference, status="failed"
+        )
+
+    assert response.status_code == 200
+    assert "Payment received" in response.text
+    assert "Wallet funding" in response.text
+    assert "Your payment is confirmed by the provider" in response.text
+    assert reference in response.text
+    verify_transaction.assert_awaited_once_with(reference=reference)
+
+
+@pytest.mark.asyncio
+async def test_payment_callback_uses_completed_intent_state():
+    from types import SimpleNamespace
+
+    reference = "SF-PLAN-UPGRADE-COMPLETE"
+    intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=uuid4(),
+        gateway_reference=reference,
+        amount=Decimal("125.50"),
+        currency="NGN",
+        status="completed",
+        intent_metadata=json.dumps(
+            {"type": "plan_upgrade", "provider": "paystack"}
+        ),
+    )
+    query_result = MagicMock()
+    query_result.scalar_one_or_none.return_value = intent
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=query_result)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    database = MagicMock()
+    database.session.return_value = session
+
+    with (
+        patch("app.common.bridge._get_sdb", return_value=database),
+        patch(
+            "app.payments.routes.paystack_service.verify_transaction",
+            new=AsyncMock(),
+        ) as verify_transaction,
+    ):
+        response = await _get_payment_callback(
+            reference=reference, status="failed"
+        )
+
+    assert response.status_code == 200
+    assert "Payment received" in response.text
+    assert "Subscription plan upgrade" in response.text
+    verify_transaction.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_payment_callback_does_not_trust_unknown_reference_status():
+    query_result = MagicMock()
+    query_result.scalar_one_or_none.return_value = None
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=query_result)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    database = MagicMock()
+    database.session.return_value = session
+
+    with patch("app.common.bridge._get_sdb", return_value=database):
+        response = await _get_payment_callback(
+            reference="not-a-payment-intent", status="success"
+        )
+
+    assert response.status_code == 200
+    assert "Status unknown" in response.text
+    assert "Payment received" not in response.text
+
+
 def _bridge_kwargs():
     return dict(
         create_tenant=AsyncMock(return_value={"id": str(uuid4()), "slug": "test"}),
@@ -237,7 +994,12 @@ def _bridge_kwargs():
             )
         ),
         delete_store_product=AsyncMock(
-            side_effect=lambda tenant_id, store_id, product_id: (
+            side_effect=lambda tenant_id, store_id, product_id, actor_id=None: (
+                True if product_id == "pid" else (_ for _ in ()).throw(ValueError("product_not_in_store"))
+            )
+        ),
+        restore_store_product=AsyncMock(
+            side_effect=lambda tenant_id, store_id, product_id, actor_id=None: (
                 True if product_id == "pid" else (_ for _ in ()).throw(ValueError("product_not_in_store"))
             )
         ),

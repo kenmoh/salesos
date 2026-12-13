@@ -1,9 +1,10 @@
 """Unit tests for the billing domain: fee bands, subscriptions, invoices."""
 
+import json
 from datetime import datetime, timedelta, UTC
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -20,6 +21,7 @@ from app.billing.invoices import (
     apply_wallet_auto_debit,
     credit_wallet,
     create_billing_settlement_link,
+    create_wallet_funding_link,
 )
 from app.billing.subscriptions import (
     change_plan,
@@ -935,4 +937,321 @@ class TestChargeDocumentFee:
                 old_status="draft",
                 document_total=Decimal("50000.00"),
             )
+
+
+def _paystack_intent_test_stubs(existing_intent=None):
+    state = {"intent": existing_intent}
+    existing_result = MagicMock()
+    existing_result.scalar_one_or_none.return_value = existing_intent
+    stored_result = MagicMock()
+    stored_result.scalar_one.side_effect = lambda: state["intent"]
+
+    payment_session = MagicMock()
+    payment_session.execute = AsyncMock(
+        side_effect=[existing_result, stored_result]
+    )
+    payment_session.commit = AsyncMock()
+    payment_session.__aenter__ = AsyncMock(return_value=payment_session)
+    payment_session.__aexit__ = AsyncMock(return_value=False)
+
+    async def merge_intent(intent):
+        state["intent"] = intent
+        return intent
+
+    payment_session.merge = AsyncMock(side_effect=merge_intent)
+    payment_db = SimpleNamespace(
+        session=MagicMock(return_value=payment_session)
+    )
+
+    identity_session = MagicMock()
+    identity_session.__aenter__ = AsyncMock(return_value=identity_session)
+    identity_session.__aexit__ = AsyncMock(return_value=False)
+    identity_db = SimpleNamespace(
+        session=MagicMock(return_value=identity_session)
+    )
+
+    async def create_intent(_session, intent):
+        state["intent"] = intent
+
+    return (
+        {"payments": payment_db, "identity": identity_db},
+        state,
+        create_intent,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "intent_type", "amount"),
+    [
+        ("paystack", "billing_settlement", None),
+        ("paystack", "wallet_funding", Decimal("85.50")),
+        ("flutterwave", "billing_settlement", None),
+        ("flutterwave", "wallet_funding", Decimal("85.50")),
+    ],
+)
+async def test_invoice_billing_links_use_configured_provider(
+    provider, intent_type, amount
+):
+    tenant_id = uuid4()
+    actor_id = str(uuid4())
+    checkout_link = f"https://checkout.{provider}.com/billing"
+    expected_amount = (
+        Decimal("247.25")
+        if intent_type == "billing_settlement"
+        else amount
+    )
+    subscription = SimpleNamespace(accrued_debt=expected_amount)
+    databases, state, create_intent = _paystack_intent_test_stubs()
+
+    create_link = (
+        create_billing_settlement_link
+        if intent_type == "billing_settlement"
+        else create_wallet_funding_link
+    )
+    checkout_metadata = {}
+    with (
+        patch("app.core.config.settings.billing_payment_provider", provider),
+        patch(
+            "app.common.bridge._get_sdb",
+            side_effect=lambda name: databases[name],
+        ),
+        patch(
+            "app.identity.repository.get_user_by_id",
+            new=AsyncMock(return_value=SimpleNamespace(email="owner@example.com")),
+        ),
+        patch(
+            "app.payments.repository.create_intent",
+            new=AsyncMock(side_effect=create_intent),
+        ),
+        patch(
+            "app.billing.invoices.get_tenant_subscription",
+            new=AsyncMock(return_value=subscription),
+        ),
+        patch(
+            "app.billing.invoices.paystack_service.create_payment_link",
+            new=AsyncMock(
+                return_value={"link": checkout_link, "tx_ref": "provider-ref"}
+            ),
+        ) as create_paystack_checkout,
+        patch(
+            "app.billing.invoices.flutterwave_service.create_payment_link",
+            new=AsyncMock(
+                return_value={"link": checkout_link, "tx_ref": "provider-ref"}
+            ),
+        ) as create_flutterwave_checkout,
+    ):
+        if intent_type == "billing_settlement":
+            result = await create_link(
+                MagicMock(), tenant_id=tenant_id, actor_id=actor_id
+            )
+        else:
+            result = await create_link(
+                MagicMock(),
+                tenant_id=tenant_id,
+                actor_id=actor_id,
+                amount=amount,
+            )
+
+    intent = state["intent"]
+    intent_metadata = json.loads(intent.intent_metadata)
+    create_checkout = (
+        create_paystack_checkout
+        if provider == "paystack"
+        else create_flutterwave_checkout
+    )
+    unused_checkout = (
+        create_flutterwave_checkout
+        if provider == "paystack"
+        else create_paystack_checkout
+    )
+    checkout_metadata.update(create_checkout.await_args.kwargs["meta"])
+    assert result["link"] == checkout_link
+    assert result["tx_ref"] == intent.gateway_reference
+    assert intent.authorization_url == checkout_link
+    assert intent_metadata["type"] == intent_type
+    assert intent_metadata["provider"] == provider
+    assert checkout_metadata == {
+        "type": intent_type,
+        "provider": provider,
+        "tenant_id": str(tenant_id),
+        "intent_id": str(intent.id),
+    }
+    assert create_checkout.await_args.kwargs["amount"] == expected_amount
+    unused_checkout.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wallet_funding_keeps_pending_intent_provider_after_setting_change():
+    tenant_id = uuid4()
+    actor_id = str(uuid4())
+    old_intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=tenant_id,
+        amount=Decimal("20.00"),
+        status="pending",
+        gateway_reference="SF-WALLET-FUND-LEGACY",
+        authorization_url="https://checkout.flutterwave.com/old",
+        intent_metadata=json.dumps(
+            {"type": "wallet_funding", "provider": "flutterwave"}
+        ),
+    )
+    databases, state, create_intent = _paystack_intent_test_stubs(old_intent)
+
+    with (
+        patch("app.core.config.settings.billing_payment_provider", "paystack"),
+        patch(
+            "app.common.bridge._get_sdb",
+            side_effect=lambda name: databases[name],
+        ),
+        patch(
+            "app.identity.repository.get_user_by_id",
+            new=AsyncMock(return_value=SimpleNamespace(email="owner@example.com")),
+        ),
+        patch(
+            "app.payments.repository.create_intent",
+            new=AsyncMock(side_effect=create_intent),
+        ) as create_payment_intent,
+        patch(
+            "app.common.paystack_service.create_payment_link",
+            new=AsyncMock(
+                return_value={
+                    "link": "https://checkout.paystack.com/recreated",
+                    "tx_ref": "provider-ref",
+                }
+            ),
+        ) as create_paystack_checkout,
+        patch(
+            "app.common.flutterwave_service.create_payment_link",
+            new=AsyncMock(
+                return_value={
+                    "link": "https://checkout.flutterwave.com/recreated",
+                    "tx_ref": "provider-ref",
+                }
+            ),
+        ) as create_flutterwave_checkout,
+    ):
+        result = await create_wallet_funding_link(
+            MagicMock(),
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+            amount=Decimal("40.00"),
+        )
+
+    intent = state["intent"]
+    intent_metadata = json.loads(intent.intent_metadata)
+    assert result["tx_ref"] == "SF-WALLET-FUND-LEGACY-R1"
+    assert intent.gateway_reference == result["tx_ref"]
+    assert intent.authorization_url == "https://checkout.flutterwave.com/recreated"
+    assert intent_metadata["provider"] == "flutterwave"
+    assert create_flutterwave_checkout.await_args.kwargs["tx_ref"] == result["tx_ref"]
+    create_paystack_checkout.assert_not_awaited()
+    create_payment_intent.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["paystack", "flutterwave"])
+async def test_plan_upgrade_link_uses_configured_provider(provider):
+    from app.billing.routes import tenant_upgrade_pay
+    from app.billing.schemas import UpgradeRequest
+
+    tenant_id = uuid4()
+    actor_id = uuid4()
+    plan = SimpleNamespace(
+        id=uuid4(),
+        slug="pro",
+        name="Pro",
+        monthly_price=Decimal("100.00"),
+    )
+    subscription = SimpleNamespace(plan_id=uuid4())
+    databases, state, create_intent = _paystack_intent_test_stubs()
+    context_session = MagicMock()
+    context_session.get = AsyncMock(return_value=None)
+    context_session.commit = AsyncMock()
+    context = SimpleNamespace(
+        session=context_session,
+        user=SimpleNamespace(
+            business_id=str(tenant_id), user_id=str(actor_id)
+        ),
+    )
+
+    with (
+        patch("app.core.config.settings.billing_payment_provider", provider),
+        patch("app.billing.upgrade.resolve_plan", new=AsyncMock(return_value=plan)),
+        patch(
+            "app.billing.upgrade.build_quote",
+            new=AsyncMock(
+                return_value={
+                    "amount_due": Decimal("99.50"),
+                    "gross": 100.0,
+                    "credit": 0.5,
+                    "currency": "NGN",
+                }
+            ),
+        ),
+        patch(
+            "app.billing.routes.sub_service.ensure_subscription",
+            new=AsyncMock(return_value=subscription),
+        ),
+        patch(
+            "app.common.bridge._get_sdb",
+            side_effect=lambda name: databases[name],
+        ),
+        patch(
+            "app.identity.repository.get_user_by_id",
+            new=AsyncMock(return_value=SimpleNamespace(email="owner@example.com")),
+        ),
+        patch(
+            "app.payments.repository.create_intent",
+            new=AsyncMock(side_effect=create_intent),
+        ),
+        patch(
+            "app.common.paystack_service.create_payment_link",
+            new=AsyncMock(
+                return_value={
+                    "link": f"https://checkout.{provider}.com/upgrade",
+                    "tx_ref": "provider-ref",
+                }
+            ),
+        ) as create_paystack_checkout,
+        patch(
+            "app.common.flutterwave_service.create_payment_link",
+            new=AsyncMock(
+                return_value={
+                    "link": f"https://checkout.{provider}.com/upgrade",
+                    "tx_ref": "provider-ref",
+                }
+            ),
+        ) as create_flutterwave_checkout,
+    ):
+        result = await tenant_upgrade_pay(
+            UpgradeRequest(plan="pro", payment_method="gateway"), context
+        )
+
+    intent = state["intent"]
+    intent_metadata = json.loads(intent.intent_metadata)
+    checkout_link = f"https://checkout.{provider}.com/upgrade"
+    create_checkout = (
+        create_paystack_checkout
+        if provider == "paystack"
+        else create_flutterwave_checkout
+    )
+    unused_checkout = (
+        create_flutterwave_checkout
+        if provider == "paystack"
+        else create_paystack_checkout
+    )
+    assert result["data"]["link"] == checkout_link
+    assert intent.authorization_url == result["data"]["link"]
+    assert intent_metadata["type"] == "plan_upgrade"
+    assert intent_metadata["provider"] == provider
+    assert create_checkout.await_args.kwargs["tx_ref"] == intent.gateway_reference
+    assert create_checkout.await_args.kwargs["amount"] == Decimal("99.50")
+    assert create_checkout.await_args.kwargs["meta"] == {
+        "type": "plan_upgrade",
+        "provider": provider,
+        "tenant_id": str(tenant_id),
+        "intent_id": str(intent.id),
+    }
+    unused_checkout.assert_not_awaited()
 

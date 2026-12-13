@@ -98,3 +98,58 @@ async def test_settlement_intents_are_not_listed_as_pos_pending_payments():
     }
     assert "SF-SETTLE-%" in string_parameters
     assert "SF-BILL-SETTLE-%" in string_parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("intent_type", "confirm_name"),
+    [
+        ("plan_upgrade", "confirm_plan_upgrade"),
+        ("billing_settlement", "confirm_billing_settlement"),
+        ("wallet_funding", "confirm_wallet_funding"),
+    ],
+)
+async def test_completed_billing_intent_is_not_settled_again(intent_type, confirm_name):
+    tenant_id = uuid4()
+    intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=tenant_id,
+        amount=Decimal("100.00"),
+        status="completed",
+        gateway_reference="SF-BILL-123",
+        intent_metadata=json.dumps(
+            {"type": intent_type, "tenant_id": str(tenant_id)}
+        ),
+    )
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    database = MagicMock()
+    database.session.return_value = session
+    confirm = getattr(bridge, confirm_name)
+
+    with (
+        patch("app.common.bridge._get_sdb", return_value=database),
+        patch(
+            "app.payments.repository.get_intent_by_id",
+            new=AsyncMock(return_value=intent),
+        ) as get_intent,
+        patch(
+            "app.payments.repository.update_intent_status", new=AsyncMock()
+        ) as update_status,
+        patch("app.billing.invoices.credit_wallet", new=AsyncMock()) as credit_wallet,
+        patch("app.billing.upgrade.apply_plan_upgrade", new=AsyncMock()) as apply_upgrade,
+    ):
+        result = await confirm(
+            business_id=str(tenant_id),
+            intent_id=str(intent.id),
+            gateway_data={"status": "success"},
+        )
+
+    assert result == {"duplicate": True}
+    get_intent.assert_awaited_once_with(
+        session, intent.id, for_update=True
+    )
+    update_status.assert_not_awaited()
+    credit_wallet.assert_not_awaited()
+    apply_upgrade.assert_not_awaited()
