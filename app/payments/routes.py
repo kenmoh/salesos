@@ -1115,14 +1115,14 @@ async def payment_callback(
 ):
     """Browser landing page after a hosted payment completes.
 
-    The page displays the local intent state or verifies the provider's status
-    for a pending intent. Only the provider webhook settles the billing effect.
+    The page displays the local intent state and can settle a pending Paystack
+    intent after verifying the transaction directly with the provider.
     """
     from html import escape
     from sqlalchemy import select
-    from urllib.parse import urlencode
 
     from app.common.bridge import _get_sdb
+    from app.core.config import settings
     from app.payments.models import PaymentIntent
 
     tx_ref = (tx_ref or reference or trxref or "").strip()
@@ -1210,7 +1210,17 @@ async def payment_callback(
                                     and currency_matches
                                     and amount_matches
                                 ):
-                                    display_status = "processing"
+                                    confirmer = {
+                                        "billing_settlement": bridge.confirm_billing_settlement,
+                                        "plan_upgrade": bridge.confirm_plan_upgrade,
+                                        "wallet_funding": bridge.confirm_wallet_funding,
+                                    }[intent_type]
+                                    await confirmer(
+                                        business_id=str(row.tenant_id),
+                                        intent_id=str(row.id),
+                                        gateway_data=verified,
+                                    )
+                                    display_status = "successful"
                                 elif verified.get("status") in {
                                     "failed",
                                     "abandoned",
@@ -1247,11 +1257,23 @@ async def payment_callback(
             pass  # the page degrades to "amount unknown" without the intent
 
     if display_status in ("successful", "completed"):
+        if paid_for == "Wallet funding":
+            successful_sub = (
+                "Wallet funding is complete. Any accrued transaction debt is "
+                "paid first, and remaining funds are added to your wallet."
+            )
+        elif paid_for in {
+            "Clear accrued billing debt",
+            "Subscription plan upgrade",
+        }:
+            successful_sub = "Your billing account has been updated."
+        else:
+            successful_sub = "Your payment has been recorded."
         badge, color, headline, sub = (
             "✓",
             "#059669",
             "Payment received",
-            "The app will refresh on its own." + (" Amount is being confirmed by the webhook now." if paid_amount else ""),
+            successful_sub,
         )
     elif display_status == "cancelled":
         badge, color, headline, sub = (
@@ -1289,10 +1311,7 @@ async def payment_callback(
             "If you completed the payment, the app will reflect it shortly.",
         )
 
-    deep_link = "sellmoh://payment/callback?" + urlencode(
-        {"tx_ref": tx_ref, "status": display_status}
-    )
-    deep_link = escape(deep_link, quote=True)
+    return_url = escape(f"{settings.web_app_url.rstrip('/')}/billing", quote=True)
     amount_html = (
         f"<div class='amount'>{format_money(paid_amount, paid_currency, decimals=2)}</div>"
         if paid_amount is not None
@@ -1355,9 +1374,19 @@ async def payment_callback(
     {amount_html}
     {ref_html}
     <div class="divider"></div>
-    <a class="btn" href="{deep_link}">Return to StoreFlow</a>
-    <p class="footnote">Opens the StoreFlow app — if nothing happens, just reopen the app.</p>
+    <a class="btn" id="return-to-store" href="{return_url}">Return to StoreFlow</a>
+    <p class="footnote">On mobile, this opens the StoreFlow app. <a href="{return_url}">Open web billing instead.</a></p>
   </main>
+  <script>
+    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+      || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    if (isMobile) {{
+      const returnButton = document.getElementById("return-to-store");
+      if (returnButton) {{
+        returnButton.setAttribute("href", "storeflow://billing");
+      }}
+    }}
+  </script>
 </body>
 </html>"""
     return HTMLResponse(html)

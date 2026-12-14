@@ -873,6 +873,14 @@ async def test_payment_callback_uses_paystack_reference_and_verified_status():
                 }
             ),
         ) as verify_transaction,
+        patch(
+            "app.payments.routes.bridge.confirm_wallet_funding",
+            new=AsyncMock(return_value={"credited": 125.5}),
+        ) as confirm_wallet_funding,
+        patch(
+            "app.core.config.settings.web_app_url",
+            "https://storeflow.servi-pal.com",
+        ),
     ):
         response = await _get_payment_callback(
             reference=reference, status="failed"
@@ -881,9 +889,84 @@ async def test_payment_callback_uses_paystack_reference_and_verified_status():
     assert response.status_code == 200
     assert "Payment received" in response.text
     assert "Wallet funding" in response.text
-    assert "Your payment is confirmed by the provider" in response.text
+    assert "Wallet funding is complete" in response.text
+    assert "accrued transaction debt is paid first" in response.text
+    assert 'href="https://storeflow.servi-pal.com/billing"' in response.text
+    assert 'setAttribute("href", "storeflow://billing")' in response.text
+    assert "Open web billing instead." in response.text
     assert reference in response.text
     verify_transaction.assert_awaited_once_with(reference=reference)
+    confirm_wallet_funding.assert_awaited_once_with(
+        business_id=str(intent.tenant_id),
+        intent_id=str(intent.id),
+        gateway_data={
+            "status": "success",
+            "reference": reference,
+            "amount": 12550,
+            "currency": "NGN",
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verified_override",
+    [
+        {"status": "failed"},
+        {"reference": "SF-OTHER-REFERENCE"},
+        {"amount": 12549},
+        {"currency": "USD"},
+    ],
+)
+async def test_payment_callback_does_not_settle_mismatched_paystack_transaction(
+    verified_override,
+):
+    from types import SimpleNamespace
+
+    reference = "SF-WALLET-FUND-CALLBACK-INVALID"
+    intent = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=uuid4(),
+        gateway_reference=reference,
+        amount=Decimal("125.50"),
+        currency="NGN",
+        status="pending",
+        intent_metadata=json.dumps(
+            {"type": "wallet_funding", "provider": "paystack"}
+        ),
+    )
+    query_result = MagicMock()
+    query_result.scalar_one_or_none.return_value = intent
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=query_result)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    database = MagicMock()
+    database.session.return_value = session
+    verified = {
+        "status": "success",
+        "reference": reference,
+        "amount": 12550,
+        "currency": "NGN",
+        **verified_override,
+    }
+
+    with (
+        patch("app.common.bridge._get_sdb", return_value=database),
+        patch(
+            "app.payments.routes.paystack_service.verify_transaction",
+            new=AsyncMock(return_value=verified),
+        ),
+        patch(
+            "app.payments.routes.bridge.confirm_wallet_funding",
+            new=AsyncMock(),
+        ) as confirm_wallet_funding,
+    ):
+        response = await _get_payment_callback(reference=reference)
+
+    assert response.status_code == 200
+    assert "Your billing account has been updated" not in response.text
+    confirm_wallet_funding.assert_not_awaited()
 
 
 @pytest.mark.asyncio

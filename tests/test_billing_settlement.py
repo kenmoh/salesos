@@ -96,8 +96,12 @@ async def test_settlement_intents_are_not_listed_as_pos_pending_payments():
     string_parameters = {
         value for value in query.compile().params.values() if isinstance(value, str)
     }
-    assert "SF-SETTLE-%" in string_parameters
-    assert "SF-BILL-SETTLE-%" in string_parameters
+    assert {
+        "SF-SETTLE-%",
+        "SF-BILL-SETTLE-%",
+        "SF-PLAN-UPGRADE-%",
+        "SF-WALLET-FUND-%",
+    }.issubset(string_parameters)
 
 
 @pytest.mark.asyncio
