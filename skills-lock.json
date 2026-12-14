@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "microsoft-excel": {
+      "commit": "72394b7bd320ee3933e98b2aec47fbbf28473292",
+      "computedHash": "457619bcc9ebf7078c7d115a2d4db33616e83c101c8feeb28affadb1901986dd",
+      "skillPath": "SKILL.md",
+      "source": "skillsaas/microsoft-excel",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

@@ -34,6 +34,7 @@ from app.auth.schemas.responses import (
     AuditLogItem,
     AuthUser,
     EmployeeCreated,
+    EmployeeDeleted,
     EmployeeListItem,
     LoginResponse,
     PermissionItem,
@@ -665,7 +666,7 @@ async def update_employee(user_id: str, payload: UpdateEmployeeRequest, ctx: DbT
 
 @router.delete(
     "/employees/{user_id}",
-    response_model=DataMessageResponse[SuccessResponse],
+    response_model=DataMessageResponse[EmployeeDeleted],
     dependencies=[Depends(require_permission("employees:delete"))],
 )
 async def delete_employee(user_id: str, ctx: DbTenantDep):
@@ -678,7 +679,17 @@ async def delete_employee(user_id: str, ctx: DbTenantDep):
         )
     except auth_service.AuthError as exc:
         raise HTTPException(status_code=400, detail=exc.message)
-    return ok(result, message="Employee deleted")
+    # The row stays, so the answer carries the moment of the removal instead
+    # of leaving the client to read the list back for it.
+    return ok(
+        {
+            "success": True,
+            "id": result.get("user_id", ""),
+            "deleted": True,
+            "deleted_at": result.get("deleted_at"),
+        },
+        message="Employee deleted",
+    )
 
 
 @router.post(

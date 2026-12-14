@@ -19,8 +19,10 @@ from app.auth.schemas.responses import (
     StockBalanceItem,
     StockMovementItem,
     StoreProductAdded,
+    StoreProductDeleted,
     StoreProductDetail,
     StoreProductsResponse,
+    StoreProductRestored,
     StoreProductUpdated,
     SuccessResponse,
     SyncResult,
@@ -385,7 +387,7 @@ async def update_store_product(store_id: str, product_id: str, payload: StorePro
 
 @router.delete(
     "/{store_id}/products/{product_id}",
-    response_model=DataResponse[SuccessResponse],
+    response_model=DataResponse[StoreProductDeleted],
     dependencies=[Depends(require_permission("inventory:write"))],
 )
 async def delete_store_product(store_id: str, product_id: str, ctx: TenantDep):
@@ -407,7 +409,7 @@ async def delete_store_product(store_id: str, product_id: str, ctx: TenantDep):
 
 @router.post(
     "/{store_id}/products/{product_id}/restore",
-    response_model=DataResponse[SuccessResponse],
+    response_model=DataResponse[StoreProductRestored],
     dependencies=[Depends(require_permission("inventory:write"))],
 )
 async def restore_store_product(store_id: str, product_id: str, ctx: TenantDep):

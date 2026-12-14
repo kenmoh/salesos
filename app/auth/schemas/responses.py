@@ -182,6 +182,26 @@ class StoreProductUpdated(_Base):
     expiry_date: date | None = None
 
 
+class StoreProductDeleted(_Base):
+    """The answer to a store scoped product removal.
+
+    The removal is scoped to one store, so the answer says what happened to
+    that store's copy. The quantity is kept on the stock row and comes back
+    with the product when it is restored.
+    """
+
+    success: bool = True
+    deleted: bool = True
+
+
+class StoreProductRestored(_Base):
+    """The answer to a restore. The product comes back with the quantity it
+    had when it was removed."""
+
+    success: bool = True
+    restored: bool = True
+
+
 # ── Stock ─────────────────────────────────────────────────────────────────────
 
 
@@ -515,6 +535,19 @@ class EmployeeListItem(_Base):
     last_ip_address: str | None = None
     created_at: str | None = None
     deleted: bool = False
+    deleted_at: str | None = None
+
+
+class EmployeeDeleted(_Base):
+    """The answer to an employee removal.
+
+    The row stays, so the answer carries the moment of the removal: a client
+    can show it without reading the list back.
+    """
+
+    success: bool = True
+    id: str = ""
+    deleted: bool = True
     deleted_at: str | None = None
 
 

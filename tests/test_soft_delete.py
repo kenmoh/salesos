@@ -328,6 +328,7 @@ async def test_restore_brings_the_employee_back_as_active():
     session = _session(
         _result(employee),  # the employee lookup
         _result(None),  # the address is still free
+        _result(rows=[("cashier",), ("manager",)]),  # the roles they held
     )
 
     result = await auth_service.restore_employee(
@@ -342,6 +343,31 @@ async def test_restore_brings_the_employee_back_as_active():
     assert result["status"] == "active"
     actions = [call.args[0].action for call in session.add.call_args_list]
     assert "employee_restored" in actions
+
+
+async def test_the_restore_answer_carries_the_roles_and_the_store():
+    """A restored employee keeps their roles and their store, so the answer
+    has to say so. A client that trusts the payload must not be told that the
+    person came back with nothing."""
+    employee = _employee(status=DELETED_USER_STATUS, deleted_at=object())
+    session = _session(
+        _result(employee),
+        _result(None),
+        _result(rows=[("cashier",), ("manager",)]),
+    )
+
+    result = await auth_service.restore_employee(
+        session=session,
+        business_id=str(employee.tenant_id),
+        user_id=str(employee.id),
+        actor_id=str(uuid4()),
+    )
+
+    assert result["roles"] == ["cashier", "manager"]
+    assert result["role"] == "cashier,manager"
+    assert result["store_id"] == str(employee.store_id)
+    assert result["deleted"] is False
+    assert result["deleted_at"] is None
 
 
 async def test_restore_is_refused_when_the_address_was_taken():
@@ -698,3 +724,177 @@ async def test_adding_a_removed_product_back_restores_it():
     assert balance.deleted_at is None
     assert store_product.status == "active"
     inventory_session.add.assert_not_called()
+
+
+# ── what the answers say ─────────────────────────────────────────────────────
+
+
+def test_the_employee_removal_answer_keeps_the_removed_markers():
+    """The answer has to carry the moment of the removal.
+
+    It used to be declared as a plain success, which quietly dropped the
+    fields the service had already produced.
+    """
+    from app.auth.schemas.responses import EmployeeDeleted
+
+    kept = EmployeeDeleted.model_validate(
+        {
+            "success": True,
+            "id": "e1",
+            "deleted": True,
+            "deleted_at": "2026-12-13T10:00:00+00:00",
+        }
+    )
+
+    assert kept.success is True
+    assert kept.id == "e1"
+    assert kept.deleted is True
+    assert kept.deleted_at == "2026-12-13T10:00:00+00:00"
+
+
+def test_the_product_removal_answers_keep_the_removed_markers():
+    from app.auth.schemas.responses import StoreProductDeleted, StoreProductRestored
+
+    removed = StoreProductDeleted.model_validate({"success": True, "deleted": True})
+    restored = StoreProductRestored.model_validate({"success": True, "restored": True})
+
+    assert removed.deleted is True
+    assert restored.restored is True
+
+
+async def test_the_employee_removal_route_answers_with_the_removal():
+    from app.auth.routes import delete_employee
+
+    ctx = MagicMock()
+    ctx.session = _session()
+    ctx.user.business_id = str(uuid4())
+    ctx.user.user_id = str(uuid4())
+    removed_at = "2026-12-13T10:00:00+00:00"
+
+    with patch.object(
+        auth_service,
+        "delete_employee",
+        new_callable=AsyncMock,
+        return_value={
+            "deleted": True,
+            "user_id": "e1",
+            "deleted_at": removed_at,
+        },
+    ):
+        answer = await delete_employee(ctx=ctx, user_id="e1")
+
+    assert answer["data"]["deleted"] is True
+    assert answer["data"]["id"] == "e1"
+    assert answer["data"]["deleted_at"] == removed_at
+
+
+# ── checkout refuses a removed product ───────────────────────────────────────
+
+
+async def test_a_removed_product_cannot_be_checked_out():
+    """A product removed from the store cannot be sold from it.
+
+    The cart refuses it when it is added, but a cart can already be open when
+    the product is removed. The sale has to be refused then too, otherwise the
+    product leaves the shelf and still sells.
+    """
+    cart = MagicMock()
+    cart.id = uuid4()
+    cart.tenant_id = uuid4()
+    cart.store_id = uuid4()
+    cart.status = "active"
+
+    catalog_product = MagicMock()
+    catalog_product.id = uuid4()
+    catalog_product.tenant_id = cart.tenant_id
+    catalog_product.expiry_date = None
+    catalog_product.block_sale_after_expiry = False
+    catalog_product.public_id = "pub-1"
+    catalog_product.name = "Widget"
+    catalog_product.selling_price = 100
+
+    removed_store_product = _store_product(status="deleted", deleted_at=object())
+    removed_store_product.product_id = catalog_product.id
+
+    cart_session = _session(_result(cart))
+    catalog_session = _session(_result(rows=[catalog_product]))
+    # The store product row says removed, and no stock row is marked.
+    inventory_session = _session(_result(rows=[removed_store_product]), _result(rows=[]))
+
+    def fake_sdb(service):
+        if service == "cart":
+            return _FakeServiceDatabase(cart_session)
+        if service == "catalog":
+            return _FakeServiceDatabase(catalog_session)
+        return _FakeServiceDatabase(inventory_session)
+
+    with (
+        patch.object(bridge, "_get_sdb", side_effect=fake_sdb),
+        patch.object(bridge, "product_tax_map", new_callable=AsyncMock, return_value={}),
+    ):
+        with pytest.raises(ValueError) as exc:
+            await bridge.checkout_cart(
+                tenant_id=str(cart.tenant_id),
+                cart_id=str(cart.id),
+                items=[{"product_public_id": "pub-1", "qty": 1}],
+                store_id=str(cart.store_id),
+            )
+
+    assert str(exc.value) == "product_removed_from_store:Widget"
+
+
+async def test_a_product_with_a_removed_stock_row_cannot_be_checked_out():
+    """The stock row carries its own removed marker.
+
+    The two writes are not one transaction, so a partial failure can leave the
+    stock row removed while the store product still looks live. The live
+    product list follows the stock row, so the checkout has to as well.
+    """
+    cart = MagicMock()
+    cart.id = uuid4()
+    cart.tenant_id = uuid4()
+    cart.store_id = uuid4()
+    cart.status = "active"
+
+    catalog_product = MagicMock()
+    catalog_product.id = uuid4()
+    catalog_product.tenant_id = cart.tenant_id
+    catalog_product.expiry_date = None
+    catalog_product.block_sale_after_expiry = False
+    catalog_product.public_id = "pub-1"
+    catalog_product.name = "Widget"
+    catalog_product.selling_price = 100
+
+    live_store_product = _store_product(status="active")
+    live_store_product.product_id = catalog_product.id
+
+    removed_balance = _balance(deleted_at=object())
+    removed_balance.product_id = catalog_product.id
+
+    cart_session = _session(_result(cart))
+    catalog_session = _session(_result(rows=[catalog_product]))
+    # The store product row looks live, but the stock row says removed.
+    inventory_session = _session(
+        _result(rows=[live_store_product]), _result(rows=[removed_balance])
+    )
+
+    def fake_sdb(service):
+        if service == "cart":
+            return _FakeServiceDatabase(cart_session)
+        if service == "catalog":
+            return _FakeServiceDatabase(catalog_session)
+        return _FakeServiceDatabase(inventory_session)
+
+    with (
+        patch.object(bridge, "_get_sdb", side_effect=fake_sdb),
+        patch.object(bridge, "product_tax_map", new_callable=AsyncMock, return_value={}),
+    ):
+        with pytest.raises(ValueError) as exc:
+            await bridge.checkout_cart(
+                tenant_id=str(cart.tenant_id),
+                cart_id=str(cart.id),
+                items=[{"product_public_id": "pub-1", "qty": 1}],
+                store_id=str(cart.store_id),
+            )
+
+    assert str(exc.value) == "product_removed_from_store:Widget"

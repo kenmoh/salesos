@@ -254,6 +254,15 @@ async def checkout_cart(cart_id: str, body: CheckoutRequest, ctx: TenantDep):
                 status_code=400,
                 detail=f"{names} has expired and cannot be sold.",
             )
+        if err.startswith("product_removed_from_store:"):
+            names = err.split(":", 1)[1]
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{names} was removed from this store and cannot be sold. "
+                    "Restore it first."
+                ),
+            )
         return JSONResponse(
             status_code=400,
             content={"message": err},

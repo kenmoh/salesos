@@ -7495,27 +7495,63 @@ async def checkout_cart(
             # Single inventory pass for the store's product overrides instead
             # of N+1 per-product sessions.
             store_product_map = {}
+            removed_product_names: list[str] = []
             cart_store_id = getattr(cart, "store_id", None)
             checkout_store_id = UUID(store_id) if store_id else cart_store_id
             if checkout_store_id:
                 from sqlalchemy import select as sa_select
 
+                from app.inventory.models import StockBalance
                 from app.stores.models import StoreProduct
 
+                product_ids = [p.id for p in products]
+                id_to_pub = {p.id: p.public_id for p in products}
+                name_by_pub = {p.public_id: p.name for p in products}
                 sdb_inv = _get_sdb("inventory")
                 async with sdb_inv.session() as inv_session:
+                    # The removed rows are read too, not filtered out: a product
+                    # that was removed from this store cannot be sold here, and
+                    # the only way to know is to see that its row says so.
                     sp_result = await inv_session.execute(
                         sa_select(StoreProduct).where(
                             StoreProduct.store_id == checkout_store_id,
-                            StoreProduct.product_id.in_([p.id for p in products]),
-                            StoreProduct.status != "deleted",
+                            StoreProduct.product_id.in_(product_ids),
                         )
                     )
-                    id_to_pub = {p.id: p.public_id for p in products}
                     for sp in sp_result.scalars().all():
                         pub = id_to_pub.get(sp.product_id)
+                        if not pub:
+                            continue
+                        if sp.status == "deleted" or sp.deleted_at is not None:
+                            removed_product_names.append(name_by_pub.get(pub, pub))
+                            continue
+                        store_product_map[pub] = sp
+
+                    # The stock row carries its own removed marker. It is set
+                    # together with the store product, but the two writes are
+                    # not one transaction, so a partial failure can leave them
+                    # out of step. The live product list follows the stock row,
+                    # so the checkout has to as well.
+                    balance_result = await inv_session.execute(
+                        sa_select(StockBalance).where(
+                            StockBalance.store_id == checkout_store_id,
+                            StockBalance.product_id.in_(product_ids),
+                            StockBalance.deleted_at.is_not(None),
+                        )
+                    )
+                    for balance in balance_result.scalars().all():
+                        pub = id_to_pub.get(balance.product_id)
                         if pub:
-                            store_product_map[pub] = sp
+                            removed_product_names.append(name_by_pub.get(pub, pub))
+
+            if removed_product_names:
+                # The product is gone from this store, so the sale cannot go
+                # through. The catalog row is still there for the other stores,
+                # which is why this is a checkout refusal and not a 404.
+                raise ValueError(
+                    "product_removed_from_store:"
+                    + ",".join(sorted(set(removed_product_names)))
+                )
 
             product_map = {p.public_id: p for p in products}
             cost_map = {}

@@ -15,7 +15,7 @@ from typing import Annotated, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload, joinedload
 
@@ -56,6 +56,7 @@ from app.billing.schemas import (
     PricingVersionCreate,
     PricingVersionOut,
     PlatformSubscriptionOut,
+    PendingBillingPaymentOut,
     SubscriptionOut,
     WalletFundLinkRequest,
     WalletFundRequest,
@@ -622,6 +623,81 @@ async def tenant_list_invoices(
         stmt = stmt.where(BillingInvoice.status == status)
     result = await ctx.session.execute(stmt)
     return result.scalars().all()
+
+
+@tenant_billing_router.get(
+    "/billing/pending-payments",
+    response_model=list[PendingBillingPaymentOut],
+)
+async def tenant_list_pending_payments(ctx: DbTenantDep):
+    import json
+
+    from app.common.bridge import _get_sdb
+    from app.payments.models import PaymentIntent
+
+    tenant_id = UUID(ctx.user.business_id)
+    reference_patterns = (
+        "SF-PLAN-UPGRADE-%",
+        "SF-BILL-SETTLE-%",
+        "SF-SETTLE-%",
+        "SF-WALLET-FUND-%",
+    )
+    statement = (
+        select(PaymentIntent)
+        .where(
+            PaymentIntent.tenant_id == tenant_id,
+            PaymentIntent.status == "pending",
+            or_(
+                *(
+                    PaymentIntent.gateway_reference.like(pattern)
+                    for pattern in reference_patterns
+                )
+            ),
+        )
+        .order_by(desc(PaymentIntent.created_at))
+        .limit(50)
+    )
+
+    async with _get_sdb("payments").session() as payment_session:
+        intents = (await payment_session.execute(statement)).scalars().all()
+
+    pending_payments = []
+    for intent in intents:
+        try:
+            metadata = (
+                json.loads(intent.intent_metadata or "{}")
+                if isinstance(intent.intent_metadata, str)
+                else intent.intent_metadata or {}
+            )
+        except (TypeError, ValueError):
+            metadata = {}
+        if not isinstance(metadata, dict):
+            continue
+
+        intent_type = metadata.get("type")
+        provider = metadata.get("provider")
+        if intent_type not in {
+            "plan_upgrade",
+            "billing_settlement",
+            "wallet_funding",
+        } or provider not in {"paystack", "flutterwave"}:
+            continue
+
+        pending_payments.append(
+            {
+                "id": intent.id,
+                "type": intent_type,
+                "provider": provider,
+                "amount": float(intent.amount),
+                "currency": intent.currency,
+                "status": intent.status,
+                "reference": intent.gateway_reference,
+                "checkout_url": intent.authorization_url,
+                "created_at": intent.created_at,
+            }
+        )
+
+    return pending_payments
 
 
 @tenant_billing_router.get(

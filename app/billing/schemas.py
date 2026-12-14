@@ -201,6 +201,18 @@ class InvoiceOut(InvoiceBase):
     created_at: datetime
 
 
+class PendingBillingPaymentOut(BaseModel):
+    id: UUID
+    type: str
+    provider: str
+    amount: float
+    currency: str
+    status: str
+    reference: str
+    checkout_url: Optional[str] = None
+    created_at: datetime
+
+
 # ── Wallet ──────────────────────────────────────────────────────────────────
 
 class WalletOut(BaseModel):

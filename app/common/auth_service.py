@@ -753,12 +753,29 @@ async def restore_employee(*, session, business_id, user_id, actor_id=None):
             details=json.dumps({"by": actor_id or "", "email": user.email}),
         ),
     )
+
+    # The account comes back with the roles it held and the store it was
+    # assigned to, so the answer has to say so. The role rows were never
+    # touched, they only need reading back. The employee list reads them the
+    # same way, so the two answers agree.
+    role_result = await session.execute(
+        select(Role.name)
+        .join(UserRole, UserRole.role_id == Role.id)
+        .where(UserRole.user_id == user.id)
+    )
+    role_names = [row[0] for row in role_result.all() if row[0]]
+
     return {
         "id": str(user.id),
         "email": user.email,
         "full_name": user.full_name,
+        "phone": user.phone,
+        "role": ",".join(role_names),
+        "roles": role_names,
+        "store_id": str(user.store_id) if user.store_id else None,
         "status": user.status,
         "is_active": user.status == "active",
+        "created_at": user.created_at.isoformat() if user.created_at else None,
         "deleted": False,
         "deleted_at": None,
     }
