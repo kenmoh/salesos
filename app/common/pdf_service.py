@@ -314,7 +314,7 @@ def generate_receipt_pdf(
     customer_name: str,
     items: list[dict],
     subtotal: float,
-    payment_method: str = "Cash",
+    payment_method: str | None = "Cash",
     total: float = 0,
     notes: str = "",
     business_name: str = "StoreFlow",
@@ -333,6 +333,8 @@ def generate_receipt_pdf(
     customer_phone: str = "",
     customer_email: str = "",
     customer_address: str = "",
+    invoice_number: str | None = None,
+    payment_date: str | None = None,
 ) -> bytes:
     pdf = StoreFlowPDF(
         business_name,
@@ -357,7 +359,12 @@ def generate_receipt_pdf(
         customer_email=customer_email,
         customer_address=customer_address,
     )
-    pdf.info_row("Payment:", payment_method)
+    if invoice_number:
+        pdf.info_row("Invoice:", invoice_number)
+    if payment_date:
+        pdf.info_row("Payment Date:", payment_date)
+    if payment_method:
+        pdf.info_row("Payment:", payment_method)
     pdf.ln(3)
 
     pdf.items_table(items)

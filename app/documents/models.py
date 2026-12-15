@@ -26,7 +26,7 @@ Document Type Conventions:
 
 Status Lifecycle by Document Type:
     - quote:      draft → sent → accepted | expired | void
-    - invoice:    draft → sent → paid | overdue | void
+    - invoice:    draft → sent → payment_pending → paid | overdue | void
     - receipt:    draft → issued | void
     - purchase_order: draft → sent → confirmed | received | cancelled
 """
@@ -34,7 +34,17 @@ Status Lifecycle by Document Type:
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import Boolean, DateTime, JSON, Numeric, String, Text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    JSON,
+    Numeric,
+    String,
+    Text,
+)
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -93,6 +103,19 @@ class Document(StoreFlowBase):
     """
 
     __tablename__ = "documents"
+    __table_args__ = (
+        CheckConstraint(
+            "(source_invoice_id IS NULL AND source_payment_id IS NULL) "
+            "OR (source_invoice_id IS NOT NULL AND source_payment_id IS NOT NULL "
+            "AND doc_type = 'receipt')",
+            name="ck_documents_receipt_sources",
+        ),
+        Index(
+            "uq_documents_source_payment_id",
+            "source_payment_id",
+            unique=True,
+        ),
+    )
 
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
@@ -114,6 +137,12 @@ class Document(StoreFlowBase):
     terms: Mapped[str | None] = mapped_column(Text, nullable=True)
     linked_sale_id: Mapped[UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), nullable=True, index=True
+    )
+    source_invoice_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("documents.id"), nullable=True
+    )
+    source_payment_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("ar_payments.id"), nullable=True
     )
     store_id: Mapped[UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), nullable=True, index=True

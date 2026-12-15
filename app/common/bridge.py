@@ -10073,7 +10073,11 @@ async def list_documents(
         A dictionary containing ``items`` (list of document dictionaries),
         ``total`` count, ``page``, and ``page_size``.
     """
-    from app.documents.repository import list_documents_by_tenant, count_items_by_documents
+    from app.documents.repository import (
+        count_items_by_documents,
+        get_receipt_source_fields,
+        list_documents_by_tenant,
+    )
 
     sdb = _get_sdb("documents")
     async with sdb.session() as session:
@@ -10088,6 +10092,9 @@ async def list_documents(
         )
         doc_ids = [d.id for d in items]
         counts = await count_items_by_documents(session, doc_ids)
+        source_fields = await get_receipt_source_fields(
+            session, doc_ids, UUID(tenant_id)
+        )
         return {
             "items": [
                 {
@@ -10102,6 +10109,14 @@ async def list_documents(
                     "due_date": d.due_date.isoformat() if d.due_date else None,
                     "store_id": str(d.store_id) if d.store_id else None,
                     "created_at": d.created_at.isoformat() if d.created_at else None,
+                    **source_fields.get(
+                        d.id,
+                        {
+                            "source_invoice_id": None,
+                            "invoice_number": None,
+                            "payment_date": None,
+                        },
+                    ),
                 }
                 for d in items
             ],
@@ -10130,7 +10145,11 @@ async def get_document_by_id(tenant_id: str, document_id: str) -> dict | None:
         ``created_at``, and ``items`` (list of item dictionaries), or
         ``None`` if the document does not exist.
     """
-    from app.documents.repository import get_document_by_id, get_document_items
+    from app.documents.repository import (
+        get_document_by_id,
+        get_document_items,
+        get_receipt_source_fields,
+    )
     from app.taxes.calc import group_tax_lines
 
     sdb = _get_sdb("documents")
@@ -10143,6 +10162,9 @@ async def get_document_by_id(tenant_id: str, document_id: str) -> dict | None:
         # entries grouped by tax, the way the cart and the receipt do.
         tax_breakdown = group_tax_lines(
             tax for item in items for tax in (item.tax_breakdown or [])
+        )
+        source_fields = await get_receipt_source_fields(
+            session, [doc.id], UUID(tenant_id)
         )
         return {
             "id": str(doc.id),
@@ -10167,6 +10189,14 @@ async def get_document_by_id(tenant_id: str, document_id: str) -> dict | None:
             "show_bank_details": bool(doc.show_bank_details),
             "pdf_url": doc.pdf_url,
             "created_at": doc.created_at.isoformat() if doc.created_at else None,
+            **source_fields.get(
+                doc.id,
+                {
+                    "source_invoice_id": None,
+                    "invoice_number": None,
+                    "payment_date": None,
+                },
+            ),
             "items": [
                 {
                     "id": str(i.id),
@@ -10219,7 +10249,7 @@ async def update_document_status(
 
     sdb = _get_sdb("documents")
     async with sdb.session() as session:
-        doc = await get_document_by_id(session, UUID(document_id))
+        doc = await get_document_by_id(session, UUID(document_id), for_update=True)
         if not doc or str(doc.tenant_id) != tenant_id:
             raise ValueError("document_not_found")
 
@@ -10231,7 +10261,7 @@ async def update_document_status(
         )
 
         updated_doc, outbox = plan_status_change(command, doc)
-        await repo_update_status(session, doc.id, new_status)
+        await repo_update_status(session, doc.id, updated_doc.status)
         for write in outbox:
             session.add(write.to_model())
         await session.commit()
@@ -10239,7 +10269,7 @@ async def update_document_status(
         return {
             "id": str(doc.id),
             "doc_number": doc.doc_number,
-            "status": new_status,
+            "status": updated_doc.status,
         }
 
 

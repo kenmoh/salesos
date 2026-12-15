@@ -22,7 +22,7 @@ Abbreviations Used in This Module
 from datetime import UTC, date, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import Date, DateTime, Numeric, String, Text
+from sqlalchemy import Date, DateTime, Index, Numeric, String, Text, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -288,6 +288,15 @@ class AccountReceivable(StoreFlowBase):
     """
 
     __tablename__ = "accounts_receivable"
+    __table_args__ = (
+        Index(
+            "uq_accounts_receivable_tenant_invoice",
+            "tenant_id",
+            "invoice_id",
+            unique=True,
+            postgresql_where=text("invoice_id IS NOT NULL"),
+        ),
+    )
 
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)

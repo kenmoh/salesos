@@ -861,6 +861,9 @@ class DocumentDetail(_Base):
     terms: str | None = None
     show_bank_details: bool = False
     created_at: datetime | None = None
+    source_invoice_id: str | None = None
+    invoice_number: str | None = None
+    payment_date: str | None = None
 
 
 class DocumentListItem(_Base):
@@ -875,6 +878,9 @@ class DocumentListItem(_Base):
     total: float = 0
     item_count: int = 0
     created_at: datetime | None = None
+    source_invoice_id: str | None = None
+    invoice_number: str | None = None
+    payment_date: str | None = None
 
 
 class DocumentStatusUpdated(_Base):

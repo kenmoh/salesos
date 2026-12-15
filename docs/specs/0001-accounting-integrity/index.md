@@ -8,6 +8,7 @@
 * [Ledger controls](0001-ledger-controls.md) defines posting rules, account ownership, and historical checks.
 * [Financial reports](0001-financial-reports.md) defines accounting dates, net balances, and cash flow reporting.
 * [Payment posting](0001-payment-posting.md) defines retry safety and the payment to journal link.
+* [Invoice payment receipts](0002-invoice-paid-receipt.md) defines invoice settlement state and linked receipt creation.
 
 ## Summary
 

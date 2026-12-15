@@ -1,31 +1,202 @@
-"""Document event handlers for the StoreFlow worker service.
-
-This module contains event handlers that create Accounts Receivable (AR) records
-and journal entries when document statuses change (e.g., invoice sent, invoice paid).
-These handlers are registered in the worker's event routing system and process
-events asynchronously via RabbitMQ.
-
-Abbreviations Used in This Module
-----------------------------------
-- AR: Accounts Receivable -- money owed TO the business by customers.
-- JE: Journal Entry -- a record of a financial transaction (debit/credit line).
-- UUID: Universally Unique Identifier -- a 128-bit identifier for primary keys.
-- UTC: Coordinated Universal Time -- the primary time standard.
-- COA: Chart of Accounts -- the complete list of all financial accounts.
-- INV: Invoice -- a request for payment from a customer.
-- NGN: Nigerian Naira -- the base currency for all financial amounts.
-
-Double-Entry Bookkeeping Rules Applied:
-    - Invoice Sent: Debit AR (1100), Credit Revenue (4000)
-    - Invoice Paid: Debit Cash (1000), Credit AR (1100)
-"""
+"""Document event handlers for invoice accounting and receipt posting."""
 
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.events.envelope import EventEnvelope
+
+
+async def _ensure_invoice_ar_and_journal(
+    session: AsyncSession,
+    invoice,
+    tenant_id: UUID,
+    *,
+    accounting_date: datetime,
+):
+    from sqlalchemy import select
+
+    from app.accounting.models import AccountReceivable, Journal
+    from app.accounting.repository import create_accounts_receivable, get_account_by_code
+    from app.accounting.rpc import post_journal
+
+    ar = await session.scalar(
+        select(AccountReceivable)
+        .where(
+            AccountReceivable.tenant_id == tenant_id,
+            AccountReceivable.invoice_id == invoice.id,
+        )
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    )
+    if ar is None:
+        total = Decimal(str(invoice.total))
+        if total <= 0:
+            raise ValueError("An invoice must have a positive total before posting")
+        due_date = invoice.due_date or invoice.created_at + timedelta(days=30)
+        ar = AccountReceivable(
+            id=uuid4(),
+            tenant_id=tenant_id,
+            invoice_id=invoice.id,
+            customer_id=invoice.customer_id,
+            customer_name=invoice.customer_name or "Unknown Customer",
+            invoice_number=invoice.doc_number,
+            amount=total,
+            amount_paid=0,
+            balance=total,
+            due_date=due_date,
+            status="pending",
+            store_id=invoice.store_id,
+        )
+        await create_accounts_receivable(session, ar)
+    elif Decimal(str(ar.amount)) != Decimal(str(invoice.total)):
+        raise ValueError("Invoice total does not match its accounts receivable record")
+
+    if ar.tenant_id != tenant_id or ar.invoice_id != invoice.id:
+        raise ValueError("Invoice and receivable tenant or source link mismatch")
+
+    journal = await session.scalar(
+        select(Journal)
+        .where(
+            Journal.tenant_id == tenant_id,
+            Journal.reference_id == invoice.id,
+            Journal.reference_type == "invoice_sent",
+        )
+        .with_for_update()
+    )
+    if journal is not None:
+        if journal.status != "posted":
+            raise ValueError("Invoice journal exists but is not posted")
+        return ar
+
+    receivable_account = await get_account_by_code(session, tenant_id, "1100")
+    revenue_account = await get_account_by_code(session, tenant_id, "4000")
+    if not receivable_account or not revenue_account:
+        raise ValueError("Required invoice ledger accounts are missing")
+
+    await post_journal(
+        session,
+        business_id=str(tenant_id),
+        user_id=None,
+        description=f"Invoice {invoice.doc_number} sent",
+        entries=[
+            {
+                "account_id": str(receivable_account.id),
+                "debit": float(ar.amount),
+                "credit": 0,
+                "description": f"Invoice {invoice.doc_number} - receivable",
+            },
+            {
+                "account_id": str(revenue_account.id),
+                "debit": 0,
+                "credit": float(ar.amount),
+                "description": f"Invoice {invoice.doc_number} - revenue",
+            },
+        ],
+        ref_id=str(invoice.id),
+        ref_type="invoice_sent",
+        store_id=str(invoice.store_id) if invoice.store_id else None,
+        accounting_date=accounting_date,
+    )
+    return ar
+
+
+async def _create_invoice_payment_receipt(
+    session: AsyncSession,
+    envelope: EventEnvelope,
+    invoice,
+    ar,
+    payment,
+    tenant_id: UUID,
+):
+    from sqlalchemy import select
+
+    from app.common.events.outbox import OutboxWrite
+    from app.documents.events import document_created_event
+    from app.documents.models import Document, DocumentItem
+    from app.documents.service import _new_doc_number
+
+    if invoice.tenant_id != tenant_id:
+        raise ValueError("Invoice tenant does not match the payment event")
+    if ar.tenant_id != tenant_id or ar.invoice_id != invoice.id:
+        raise ValueError("Payment receivable does not belong to the source invoice")
+    if payment.tenant_id != tenant_id or payment.ar_id != ar.id:
+        raise ValueError("Payment tenant or receivable does not match the source invoice")
+
+    receipt = await session.scalar(
+        select(Document)
+        .where(Document.source_payment_id == payment.id)
+        .with_for_update()
+    )
+    if receipt is not None:
+        if (
+            receipt.tenant_id != tenant_id
+            or receipt.source_invoice_id != invoice.id
+            or receipt.doc_type != "receipt"
+        ):
+            raise ValueError("Existing payment receipt has mismatched source records")
+        return receipt
+
+    amount = Decimal(str(payment.amount))
+    if amount <= 0:
+        raise ValueError("A receipt requires a positive applied payment amount")
+    created_by = envelope.actor_id or invoice.created_by
+    receipt = Document(
+        id=uuid4(),
+        tenant_id=tenant_id,
+        doc_number=_new_doc_number("receipt"),
+        doc_type="receipt",
+        status="issued",
+        customer_id=invoice.customer_id,
+        customer_name=invoice.customer_name,
+        customer_email=invoice.customer_email,
+        customer_phone=invoice.customer_phone,
+        customer_address=invoice.customer_address,
+        subtotal=amount,
+        discount=0,
+        tax=0,
+        total=amount,
+        notes=None,
+        terms=None,
+        source_invoice_id=invoice.id,
+        source_payment_id=payment.id,
+        store_id=invoice.store_id,
+        show_bank_details=False,
+        created_by=created_by,
+    )
+    item = DocumentItem(
+        id=uuid4(),
+        document_id=receipt.id,
+        description=f"Payment received for invoice {invoice.doc_number}",
+        qty=1,
+        unit_price=amount,
+        discount_pct=0,
+        tax_rate=None,
+        line_total=amount,
+    )
+    session.add_all((receipt, item))
+    await session.flush()
+
+    event = document_created_event(
+        tenant_id=tenant_id,
+        document_id=receipt.id,
+        doc_number=receipt.doc_number,
+        doc_type="receipt",
+        total=str(amount),
+        created_by=created_by,
+        item_count=1,
+        correlation_id=envelope.correlation_id,
+    )
+    session.add(
+        OutboxWrite(
+            event=event,
+            aggregate_type="document",
+            aggregate_id=str(receipt.id),
+        ).to_model()
+    )
+    return receipt
 
 
 async def handle_document_status_changed(
@@ -38,9 +209,8 @@ async def handle_document_status_changed(
 
         - Invoice → sent: Creates an Accounts Receivable record and a journal
           entry (Debit AR 1100, Credit Revenue 4000).
-        - Invoice → paid: Updates the AR record and creates a journal entry
-          (Debit Cash 1000, Credit AR 1100).
-        - Invoice → void: Marks the AR record as voided (if it exists).
+        - Invoice → paid: Posts the AR payment and journal, creates an issued
+          receipt, and marks the invoice paid in the same transaction.
         - Other document types: No action (quotes, receipts, POs have no AR impact).
 
     Event Payload:
@@ -58,182 +228,99 @@ async def handle_document_status_changed(
         envelope: The event envelope containing the status change payload.
         session: The async SQLAlchemy database session for persistence.
     """
-    from app.accounting.models import AccountReceivable, ArPayment, Journal
-    from app.accounting.rpc import post_journal, record_ar_payment
-    from app.accounting.repository import (
-        create_accounts_receivable,
-        get_account_by_code,
-    )
+    from app.accounting.models import ArPayment, Journal
+    from app.accounting.rpc import record_ar_payment
     from app.documents.models import Document
     from sqlalchemy import select
 
     doc_type = envelope.payload.get("doc_type")
     new_status = envelope.payload.get("new_status")
     document_id = envelope.payload.get("document_id")
-    doc_number = envelope.payload.get("doc_number")
-    total = envelope.payload.get("total")
-    customer_name = envelope.payload.get("customer_name", "Unknown Customer")
-    customer_id = envelope.payload.get("customer_id")
-    due_date_str = envelope.payload.get("due_date")
-    tenant_id = envelope.payload.get("tenant_id") or (
+    payload_tenant_id = envelope.payload.get("tenant_id")
+    tenant_id = payload_tenant_id or (
         str(envelope.tenant_id) if envelope.tenant_id else None
     )
-
-    if not all([doc_type, new_status, document_id, tenant_id]):
-        return
 
     # Only handle invoices (other document types have no AR impact)
     if doc_type != "invoice":
         return
+    if new_status not in {"sent", "paid"}:
+        return
+    if not document_id or not tenant_id:
+        raise ValueError("Invoice status event is missing its document or tenant ID")
+
+    tenant_uuid = UUID(tenant_id)
+    if envelope.tenant_id and payload_tenant_id and envelope.tenant_id != tenant_uuid:
+        raise ValueError("Invoice status event tenant IDs do not match")
+
+    invoice = await session.scalar(
+        select(Document)
+        .where(
+            Document.id == UUID(document_id),
+            Document.tenant_id == tenant_uuid,
+        )
+        .with_for_update()
+    )
+    if invoice is None or invoice.doc_type != "invoice":
+        raise ValueError("Invoice status event source document was not found")
 
     # ─── Invoice → sent: Create AR + journal entry ──────────────────────────
     if new_status == "sent":
-        if not total or not customer_id or not doc_number:
-            return
-
-        # Redelivery guard: the outbox can replay an event after a retry or a
-        # broker redelivery. Without this the same invoice would post
-        # Dr 1100 / Cr 4000 again and double-count the revenue. The AR row and
-        # its journal are created together, so the row is the marker.
-        already_sent = await session.execute(
-            select(AccountReceivable.id).where(
-                AccountReceivable.invoice_id == UUID(document_id),
-                AccountReceivable.tenant_id == UUID(tenant_id),
-            )
-        )
-        if already_sent.scalar_one_or_none() is not None:
-            return
-
-        already_booked = await session.execute(
-            select(Journal.id).where(
-                Journal.tenant_id == UUID(tenant_id),
-                Journal.reference_id == UUID(document_id),
-                Journal.reference_type == "invoice_sent",
-                Journal.status == "posted",
-            )
-        )
-        if already_booked.scalar_one_or_none() is not None:
-            return
-
-        # Look up the AR and Revenue accounts for this tenant
-        receivable_account = await get_account_by_code(session, UUID(tenant_id), "1100")
-        revenue_account = await get_account_by_code(session, UUID(tenant_id), "4000")
-        if not receivable_account or not revenue_account:
-            return
-
-        # Parse due_date (default to 30 days from now if not provided)
-        due_date = datetime.now(UTC) + timedelta(days=30)
-        if due_date_str:
-            try:
-                due_date = datetime.fromisoformat(due_date_str.replace("Z", "+00:00"))
-            except (ValueError, AttributeError):
-                pass  # Keep default
-
-        # Create the AR record (tagged with the document's store, if any)
-        doc_store_id = (
-            await session.execute(
-                select(Document.store_id).where(
-                    Document.id == UUID(document_id),
-                    Document.tenant_id == UUID(tenant_id),
-                )
-            )
-        ).scalar_one_or_none()
-        ar = AccountReceivable(
-            id=uuid4(),
-            tenant_id=UUID(tenant_id),
-            invoice_id=UUID(document_id),
-            customer_id=UUID(customer_id) if customer_id else None,
-            customer_name=customer_name,
-            invoice_number=doc_number,
-            amount=float(total),
-            amount_paid=0,
-            balance=float(total),
-            due_date=due_date,
-            status="pending",
-            store_id=doc_store_id,
-        )
-        await create_accounts_receivable(session, ar)
-
-        description = f"Invoice {doc_number} sent"
-        await post_journal(
+        await _ensure_invoice_ar_and_journal(
             session,
-            business_id=tenant_id,
-            user_id=None,
-            description=description,
-            entries=[
-                {
-                    "account_id": str(receivable_account.id),
-                    "debit": float(total),
-                    "credit": 0,
-                    "description": f"Invoice {doc_number} - receivable",
-                },
-                {
-                    "account_id": str(revenue_account.id),
-                    "debit": 0,
-                    "credit": float(total),
-                    "description": f"Invoice {doc_number} - revenue",
-                },
-            ],
-            ref_id=document_id,
-            ref_type="invoice_sent",
-            store_id=str(doc_store_id) if doc_store_id else None,
+            invoice,
+            tenant_uuid,
             accounting_date=envelope.occurred_at,
         )
+        return
 
     # ─── Invoice → paid: Record an AR payment and linked journal ────────────
     elif new_status == "paid":
-        if not total or not document_id:
-            return
-
-        from sqlalchemy import select
+        if invoice.status in {"draft", "void"}:
+            raise ValueError(f"Invoice in '{invoice.status}' status cannot be paid")
 
         # Older invoice-paid events were journaled against the document ID.
-        already_paid = await session.execute(
+        already_paid = await session.scalar(
             select(Journal.id).where(
-                Journal.tenant_id == UUID(tenant_id),
-                Journal.reference_id == UUID(document_id),
+                Journal.tenant_id == tenant_uuid,
+                Journal.reference_id == invoice.id,
                 Journal.reference_type == "invoice_paid",
                 Journal.status == "posted",
             )
         )
-        if already_paid.scalar_one_or_none() is not None:
+        if already_paid is not None:
             return
 
-        ar_result = await session.execute(
-            select(AccountReceivable).where(
-                AccountReceivable.invoice_id == UUID(document_id),
-                AccountReceivable.tenant_id == UUID(tenant_id),
-            )
+        ar = await _ensure_invoice_ar_and_journal(
+            session,
+            invoice,
+            tenant_uuid,
+            accounting_date=invoice.created_at,
         )
-        ar = ar_result.scalar_one_or_none()
-        if ar is None:
-            return
 
         payment_key = str(envelope.event_id)
-        prior_result = await session.execute(
+        prior_payment = await session.scalar(
             select(ArPayment).where(
-                ArPayment.tenant_id == UUID(tenant_id),
+                ArPayment.tenant_id == tenant_uuid,
                 ArPayment.idempotency_key == payment_key,
-            )
+            ).with_for_update()
         )
-        prior_payment = prior_result.scalar_one_or_none()
-        replaying_this_invoice = prior_payment is not None and prior_payment.ar_id == ar.id
+        if prior_payment is not None and prior_payment.ar_id != ar.id:
+            raise ValueError("Payment event idempotency key belongs to a different receivable")
 
-        from decimal import Decimal
-
-        if replaying_this_invoice:
+        if prior_payment is not None:
             to_apply = Decimal(str(prior_payment.amount))
         else:
             outstanding = Decimal(str(ar.balance))
-            to_apply = min(Decimal(str(total)), outstanding)
+            to_apply = min(Decimal(str(invoice.total)), outstanding)
         if to_apply <= 0:
-            return
+            if invoice.status == "paid":
+                return
+            raise ValueError("Invoice has no outstanding AR balance to settle")
 
-        description = f"Invoice {doc_number or document_id} paid"
-        payment_date = (
-            prior_payment.payment_date
-            if replaying_this_invoice
-            else envelope.payload.get("payment_date") or envelope.occurred_at
+        description = f"Invoice {invoice.doc_number} paid"
+        payment_date = prior_payment.payment_date if prior_payment else (
+            envelope.payload.get("payment_date") or envelope.occurred_at
         )
         if isinstance(payment_date, datetime):
             payment_date = (
@@ -241,14 +328,14 @@ async def handle_document_status_changed(
                 if payment_date.tzinfo
                 else payment_date.replace(tzinfo=UTC)
             ).date()
-        elif not isinstance(payment_date, date):
+        elif isinstance(payment_date, date):
+            pass
+        else:
             payment_date = date.fromisoformat(str(payment_date)[:10])
 
-        notes = prior_payment.notes if replaying_this_invoice else description
-        store_id = (
-            prior_payment.store_id if replaying_this_invoice else ar.store_id
-        )
-        if replaying_this_invoice:
+        notes = prior_payment.notes if prior_payment else description
+        store_id = prior_payment.store_id if prior_payment else ar.store_id
+        if prior_payment:
             fingerprint = prior_payment.request_fingerprint
         else:
             import hashlib
@@ -269,7 +356,7 @@ async def handle_document_status_changed(
             ).hexdigest()
         result = await record_ar_payment(
             session,
-            business_id=tenant_id,
+            business_id=str(tenant_uuid),
             ar_id=str(ar.id),
             amount=float(to_apply),
             payment_date=payment_date.isoformat(),
@@ -281,3 +368,32 @@ async def handle_document_status_changed(
         )
         if result.get("error"):
             raise ValueError(f"Unable to post invoice payment: {result['error']}")
+
+        payment_id = result.get("payment_id") or (
+            str(prior_payment.id) if prior_payment else None
+        )
+        if not payment_id:
+            raise ValueError("AR payment posting did not return a payment ID")
+        payment = await session.scalar(
+            select(ArPayment)
+            .where(
+                ArPayment.id == UUID(str(payment_id)),
+                ArPayment.tenant_id == tenant_uuid,
+            )
+            .with_for_update()
+        )
+        if payment is None:
+            raise ValueError("Posted AR payment could not be reloaded")
+
+        await _create_invoice_payment_receipt(
+            session,
+            envelope,
+            invoice,
+            ar,
+            payment,
+            tenant_uuid,
+        )
+        invoice.status = "paid"
+        await session.flush()
+        return
+

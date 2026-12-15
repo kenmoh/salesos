@@ -83,7 +83,9 @@ async def replace_document_items(
     await session.flush()
 
 
-async def get_document_by_id(session: AsyncSession, document_id: UUID) -> Document | None:
+async def get_document_by_id(
+    session: AsyncSession, document_id: UUID, *, for_update: bool = False
+) -> Document | None:
     """Retrieve a single document by its UUID.
 
     Args:
@@ -93,7 +95,10 @@ async def get_document_by_id(session: AsyncSession, document_id: UUID) -> Docume
     Returns:
         The Document if found, or None if no matching document exists.
     """
-    result = await session.execute(select(Document).where(Document.id == document_id))
+    query = select(Document).where(Document.id == document_id)
+    if for_update:
+        query = query.with_for_update()
+    result = await session.execute(query)
     return result.scalar_one_or_none()
 
 
@@ -188,6 +193,74 @@ async def count_items_by_documents(
         .group_by(DocumentItem.document_id)
     )
     return {row.document_id: row.cnt for row in result}
+
+
+async def get_receipt_source_fields(
+    session: AsyncSession,
+    document_ids: list[UUID],
+    tenant_id: UUID,
+) -> dict[UUID, dict[str, str | None]]:
+    """Return validated invoice and payment references for receipt documents."""
+    from sqlalchemy import and_, select
+    from sqlalchemy.orm import aliased
+
+    from app.accounting.models import AccountReceivable, ArPayment
+
+    fields = {
+        document_id: {
+            "source_invoice_id": None,
+            "invoice_number": None,
+            "payment_date": None,
+        }
+        for document_id in document_ids
+    }
+    if not document_ids:
+        return fields
+
+    receipt = aliased(Document)
+    invoice = aliased(Document)
+    result = await session.execute(
+        select(
+            receipt.id.label("receipt_id"),
+            invoice.id.label("invoice_id"),
+            invoice.doc_number.label("invoice_number"),
+            ArPayment.payment_date.label("payment_date"),
+        )
+        .join(
+            invoice,
+            and_(
+                receipt.source_invoice_id == invoice.id,
+                invoice.tenant_id == tenant_id,
+            ),
+        )
+        .join(
+            ArPayment,
+            and_(
+                receipt.source_payment_id == ArPayment.id,
+                ArPayment.tenant_id == tenant_id,
+            ),
+        )
+        .join(
+            AccountReceivable,
+            and_(
+                ArPayment.ar_id == AccountReceivable.id,
+                AccountReceivable.tenant_id == tenant_id,
+                AccountReceivable.invoice_id == invoice.id,
+            ),
+        )
+        .where(
+            receipt.id.in_(document_ids),
+            receipt.tenant_id == tenant_id,
+            receipt.doc_type == "receipt",
+        )
+    )
+    for row in result:
+        fields[row.receipt_id] = {
+            "source_invoice_id": str(row.invoice_id),
+            "invoice_number": row.invoice_number,
+            "payment_date": row.payment_date.isoformat() if row.payment_date else None,
+        }
+    return fields
 
 
 async def update_document_status(session: AsyncSession, document_id: UUID, status: str) -> Document:

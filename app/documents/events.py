@@ -37,7 +37,7 @@ def document_created_event(
     doc_number: str,
     doc_type: str,
     total: str,
-    created_by: UUID,
+    created_by: UUID | None,
     item_count: int,
     correlation_id: str | None = None,
 ) -> EventEnvelope:

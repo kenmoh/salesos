@@ -194,13 +194,13 @@ class DocumentStatusCommand(BaseModel):
 
     Valid Transitions:
         - quote:      draft → sent → accepted | expired | void
-        - invoice:    draft → sent → paid | overdue | void
+        - invoice:    draft → sent → payment_pending → paid | overdue | void
         - receipt:    draft → issued | void
         - purchase_order: draft → sent → confirmed | received | cancelled
 
     Accounting Impact:
         - When invoice status changes to "sent": Creates AR record and journal.
-        - When invoice status changes to "paid": Updates AR and creates journal.
+        - A "paid" request enters payment_pending; the worker posts AR and marks paid.
 
     Attributes:
         document_id: UUID of the document to update.

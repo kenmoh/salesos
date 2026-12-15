@@ -9,6 +9,7 @@ import logging
 import aio_pika
 
 from app.common.messagebus.publisher import EXCHANGE_NAME, EXCHANGE_TYPE
+from app.common.events.names import DOCUMENT_STATUS_CHANGED
 
 logger = logging.getLogger("storeflow.messagebus.setup")
 
@@ -43,6 +44,7 @@ SERVICE_QUEUES: dict[str, list[str]] = {
         "sales.sale_returned",
         "documents.status_changed",
     ],
+    "documents": [DOCUMENT_STATUS_CHANGED],
 }
 
 

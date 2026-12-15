@@ -25,9 +25,9 @@ Abbreviations Used in This Module
 Document Lifecycle:
     - Documents start in "draft" status and can be edited.
     - When sent to a customer/supplier, status changes to "sent".
-    - For invoices: "sent" → "paid" (customer paid) or "overdue" (past due date).
+    - For invoices: "sent" → "payment_pending" → "paid" after settlement.
     - For quotes: "sent" → "accepted" (customer accepted) or "expired" (past有效期).
-    - Documents can be voided at any point to cancel them.
+    - A payment-pending invoice cannot be voided.
 """
 
 from datetime import UTC, datetime
@@ -47,22 +47,21 @@ from app.documents.schemas import (
 )
 from app.taxes.calc import DEFAULT_TAX_ACCOUNT, TaxLine, compute_taxes
 
-# Valid statuses per document type, in the order they should be reached.
-#
-# Transitions are not enforced as a graph: a status in the list is reachable,
-# so a sent invoice can still be paid after being marked overdue, and a draft
-# can be voided directly. What matters is that the spellings here are the only
-# ones accepted, because the client sends them verbatim — the app asked for
-# "voided" and this said "void", which failed as a 500 until it was caught.
-#
-# Note the split: quotes, invoices and receipts are voided; a purchase order is
-# cancelled, since a PO that has already been received is not "voided" so much
-# as called off.
+# Valid status values per document type.
 VALID_TRANSITIONS: dict[str, list[str]] = {
     "quote": ["draft", "sent", "accepted", "expired", "void"],
-    "invoice": ["draft", "sent", "paid", "overdue", "void"],
+    "invoice": ["draft", "sent", "payment_pending", "paid", "overdue", "void"],
     "receipt": ["draft", "issued", "void"],
     "purchase_order": ["draft", "sent", "confirmed", "received", "cancelled"],
+}
+
+INVOICE_STATUS_TRANSITIONS: dict[str, set[str]] = {
+    "draft": {"sent", "void"},
+    "sent": {"payment_pending", "overdue", "void"},
+    "overdue": {"payment_pending", "void"},
+    "payment_pending": set(),
+    "paid": set(),
+    "void": set(),
 }
 
 
@@ -362,15 +361,13 @@ def plan_status_change(
     This function validates that the requested status transition is allowed for
     the document type, then creates the status change event.
 
-    Valid Transitions:
-        - quote:      draft → sent → accepted | expired | void
-        - invoice:    draft → sent → paid | overdue | void
-        - receipt:    draft → issued | void
-        - purchase_order: draft → sent → confirmed | received | cancelled
+    Invoice transitions are checked against the current state. A paid request
+    stores ``payment_pending`` and keeps ``paid`` in the event as the worker's
+    settlement intent.
 
     Accounting Impact (handled by worker event handler):
         - invoice sent → sent: Creates AR record and journal entry
-        - invoice sent → paid: Updates AR and creates journal entry
+        - invoice payment_pending → paid: Posts payment and creates its receipt
 
     Args:
         command: The DocumentStatusCommand containing the new status.
@@ -393,15 +390,29 @@ def plan_status_change(
         ... )
         >>> updated_doc, events = plan_status_change(command, doc)
     """
-    # Validate the status transition
-    allowed = VALID_TRANSITIONS.get(doc.doc_type, [])
-    if command.new_status not in allowed:
-        raise ValueError(
-            f"Invalid status '{command.new_status}' for {doc.doc_type}. Allowed: {allowed}"
-        )
-
     old_status = doc.status
-    doc.status = command.new_status
+    event_status = command.new_status
+    status_to_store = command.new_status
+
+    if doc.doc_type == "invoice":
+        if command.new_status == "payment_pending":
+            raise ValueError("payment_pending is an internal invoice status")
+        if command.new_status == "paid":
+            status_to_store = "payment_pending"
+        allowed = INVOICE_STATUS_TRANSITIONS.get(doc.status, set())
+        if status_to_store not in allowed:
+            raise ValueError(
+                f"Invalid status transition '{doc.status}' to '{command.new_status}' "
+                "for invoice"
+            )
+    else:
+        allowed = VALID_TRANSITIONS.get(doc.doc_type, [])
+        if command.new_status not in allowed:
+            raise ValueError(
+                f"Invalid status '{command.new_status}' for {doc.doc_type}. Allowed: {allowed}"
+            )
+
+    doc.status = status_to_store
 
     # Create the status_changed event for the outbox
     # Includes doc_type, total, customer info, and due_date for accounting worker
@@ -411,7 +422,7 @@ def plan_status_change(
         doc_number=doc.doc_number,
         doc_type=doc.doc_type,
         old_status=old_status,
-        new_status=command.new_status,
+        new_status=event_status,
         actor_id=command.actor_id,
         total=str(doc.total) if doc.total else None,
         customer_name=doc.customer_name,

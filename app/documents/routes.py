@@ -351,6 +351,13 @@ def _build_document_pdf(doc: dict, business: dict | None = None) -> tuple[str, s
     )
 
     if doc_type == "receipt":
+        receipt_kwargs = {}
+        if doc.get("source_invoice_id"):
+            receipt_kwargs = {
+                "payment_method": None,
+                "invoice_number": doc.get("invoice_number"),
+                "payment_date": _format_due_date(doc.get("payment_date")),
+            }
         pdf_bytes = generate_receipt_pdf(
             sale_number=doc_number,
             customer_name=customer_name,
@@ -362,6 +369,7 @@ def _build_document_pdf(doc: dict, business: dict | None = None) -> tuple[str, s
             tax_breakdown=tax_breakdown,
             **business_kwargs,
             **customer_kwargs,
+            **receipt_kwargs,
         )
     elif doc_type == "quote":
         pdf_bytes = generate_quote_pdf(

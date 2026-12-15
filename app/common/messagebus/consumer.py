@@ -8,12 +8,15 @@ import logfire
 from aio_pika.abc import AbstractIncomingMessage
 from app.common.events.envelope import EventEnvelope
 from app.common.events.inbox import InboxEvent
+from app.common.events.names import DOCUMENT_STATUS_CHANGED
 from app.common.messagebus.publisher import EXCHANGE_NAME, EXCHANGE_TYPE
 from sqlalchemy import select, text
 
 logger = logging.getLogger("storeflow.messagebus.consumer")
 
 EventHandler = Callable[[EventEnvelope, Any], Coroutine[Any, Any, None]]
+INVOICE_STATUS_RETRY_DELAYS_MS = (30_000, 60_000, 120_000, 240_000, 300_000)
+INVOICE_STATUS_RETRY_HEADER = "x-invoice-status-retry-count"
 
 
 class EventConsumer:
@@ -39,6 +42,12 @@ class EventConsumer:
         self.prefetch_count = prefetch_count
         self._handlers: dict[str, EventHandler] = {}
         self._running = False
+        self._retry_exchange_name = f"{self.queue_name}.retry.exchange"
+        self._retry_queue_names = [
+            f"{self.queue_name}.retry.{attempt}"
+            for attempt in range(1, len(INVOICE_STATUS_RETRY_DELAYS_MS) + 1)
+        ]
+        self._dead_letter_queue_name = f"{self.queue_name}.dead-letter"
 
     def register_handler(self, event_type: str, handler: EventHandler) -> None:
         self._handlers[event_type] = handler
@@ -53,6 +62,8 @@ class EventConsumer:
             queue = await channel.declare_queue(self.queue_name, durable=True, auto_delete=False)
             for key in self.routing_keys:
                 await queue.bind(exchange, routing_key=key)
+            if self.service_name == "documents":
+                await self._declare_invoice_retry_topology(channel, queue)
             logger.info(
                 "Consumer '%s' listening on %s with keys %s",
                 self.service_name,
@@ -70,26 +81,137 @@ class EventConsumer:
                                 queue=self.queue_name,
                             )
                             with span:
-                                await self._handle_message(message)
-                                span.set_attribute("outcome", "processed")
+                                outcome = await self._process_delivery(channel, message)
+                                span.set_attribute("outcome", outcome)
                         except Exception:
                             if span is not None:
                                 span.set_attribute("outcome", "failed")
-                            # A failed event must not kill the runner: the
-                            # process context acks the message and we keep
-                            # consuming.
-                            logger.exception(
-                                "Dropping unprocessable event after handler failure"
-                            )
-                            logfire.span(
-                                "event.failed",
-                                service=self.service_name,
-                                queue=self.queue_name,
-                                outcome="runner-drop",
-                            )
+                            logger.exception("Unexpected consumer delivery failure")
+                            if (
+                                not message.processed
+                                and self._is_retryable_invoice_status(message.body)
+                            ):
+                                await message.nack(requeue=True)
 
     async def stop(self) -> None:
         self._running = False
+
+    async def _process_delivery(
+        self,
+        channel: Any,
+        message: AbstractIncomingMessage,
+    ) -> str:
+        try:
+            await self._handle_message(message)
+            return "processed"
+        except Exception as exc:
+            if not self._is_retryable_invoice_status(message.body):
+                logger.exception("Dropping unprocessable event after handler failure")
+                logfire.span(
+                    "event.failed",
+                    service=self.service_name,
+                    queue=self.queue_name,
+                    outcome="runner-drop",
+                )
+                return "runner-drop"
+
+            try:
+                target_queue = await self._route_failed_invoice_event(
+                    channel, message, exc
+                )
+                await message.ack()
+                return f"routed:{target_queue}"
+            except Exception:
+                logger.exception("Could not route invoice status event; requeueing")
+                await message.nack(requeue=True)
+                return "requeued"
+
+    async def _declare_invoice_retry_topology(self, channel: Any, queue: Any) -> None:
+        retry_exchange = await channel.declare_exchange(
+            self._retry_exchange_name,
+            aio_pika.ExchangeType.DIRECT,
+            durable=True,
+        )
+        await queue.bind(retry_exchange, routing_key=self.queue_name)
+
+        for retry_queue_name, delay_ms in zip(
+            self._retry_queue_names, INVOICE_STATUS_RETRY_DELAYS_MS
+        ):
+            await channel.declare_queue(
+                retry_queue_name,
+                durable=True,
+                auto_delete=False,
+                arguments={
+                    "x-message-ttl": delay_ms,
+                    "x-dead-letter-exchange": self._retry_exchange_name,
+                    "x-dead-letter-routing-key": self.queue_name,
+                },
+            )
+
+        await channel.declare_queue(
+            self._dead_letter_queue_name,
+            durable=True,
+            auto_delete=False,
+        )
+
+    def _is_retryable_invoice_status(self, body: bytes) -> bool:
+        if self.service_name != "documents":
+            return False
+        try:
+            envelope = EventEnvelope(**json.loads(body.decode("utf-8")))
+        except Exception:
+            return False
+        return (
+            envelope.event_type == DOCUMENT_STATUS_CHANGED
+            and envelope.payload.get("doc_type") == "invoice"
+        )
+
+    async def _route_failed_invoice_event(
+        self,
+        channel: Any,
+        message: AbstractIncomingMessage,
+        error: Exception,
+    ) -> str:
+        headers = dict(message.headers or {})
+        try:
+            retry_count = int(headers.get(INVOICE_STATUS_RETRY_HEADER, 0))
+        except (TypeError, ValueError):
+            retry_count = 0
+        retry_count = max(0, retry_count)
+
+        if retry_count >= len(INVOICE_STATUS_RETRY_DELAYS_MS):
+            target_queue = self._dead_letter_queue_name
+            headers["x-dead-letter-reason"] = str(error)[:500]
+            logger.error(
+                "Invoice status event exhausted %d retries; routed to %s",
+                retry_count,
+                target_queue,
+            )
+        else:
+            retry_count += 1
+            headers[INVOICE_STATUS_RETRY_HEADER] = retry_count
+            target_queue = self._retry_queue_names[retry_count - 1]
+            logger.warning(
+                "Retrying invoice status event (%d/%d) via %s",
+                retry_count,
+                len(INVOICE_STATUS_RETRY_DELAYS_MS),
+                target_queue,
+            )
+
+        retry_message = aio_pika.Message(
+            body=message.body,
+            content_type=message.content_type,
+            headers=headers,
+            message_id=message.message_id,
+            correlation_id=message.correlation_id,
+            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+        )
+        await channel.default_exchange.publish(
+            retry_message,
+            routing_key=target_queue,
+            mandatory=True,
+        )
+        return target_queue
 
     async def _handle_message(self, message: AbstractIncomingMessage) -> None:
         try:

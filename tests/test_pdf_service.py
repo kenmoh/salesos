@@ -140,6 +140,69 @@ def test_generate_receipt_and_quote_are_pdfs():
     assert quote.startswith(b"%PDF")
 
 
+def test_automatic_receipt_pdf_shows_invoice_and_payment_without_method(monkeypatch):
+    from app.documents.routes import _build_document_pdf
+
+    info_rows = []
+    totals = []
+    original_info_row = StoreFlowPDF.info_row
+    original_totals_section = StoreFlowPDF.totals_section
+
+    def capture_info_row(pdf, label, value):
+        info_rows.append((label, value))
+        return original_info_row(pdf, label, value)
+
+    def capture_totals_section(pdf, subtotal, tax, total, **kwargs):
+        totals.append((subtotal, tax, total))
+        return original_totals_section(pdf, subtotal, tax, total, **kwargs)
+
+    monkeypatch.setattr(StoreFlowPDF, "info_row", capture_info_row)
+    monkeypatch.setattr(StoreFlowPDF, "totals_section", capture_totals_section)
+
+    doc = _doc(
+        "receipt",
+        doc_number="RCP-20260302-ABC12345",
+        subtotal=60000,
+        tax=0,
+        total=60000,
+        source_invoice_id="source-invoice-id",
+        invoice_number="INV-20260301-ABC12345",
+        payment_date="2026-03-02T00:00:00+00:00",
+    )
+    _, doc_number, pdf_bytes = _build_document_pdf(doc, _business())
+
+    assert pdf_bytes.startswith(b"%PDF")
+    assert doc_number == "RCP-20260302-ABC12345"
+    assert ("Invoice:", "INV-20260301-ABC12345") in info_rows
+    assert ("Payment Date:", "02 Mar 2026") in info_rows
+    assert not any(label == "Payment:" for label, _ in info_rows)
+    assert totals[-1] == (60000.0, 0.0, 60000.0)
+
+
+def test_manual_receipt_pdf_keeps_cash_default():
+    info_rows = []
+    original_info_row = StoreFlowPDF.info_row
+
+    def capture_info_row(pdf, label, value):
+        info_rows.append((label, value))
+        return original_info_row(pdf, label, value)
+
+    StoreFlowPDF.info_row = capture_info_row
+    try:
+        pdf = generate_receipt_pdf(
+            sale_number="SAL-1",
+            customer_name="Buyer",
+            items=[{"description": "Item", "qty": 1, "unit_price": 1000}],
+            subtotal=1000,
+            total=1000,
+        )
+    finally:
+        StoreFlowPDF.info_row = original_info_row
+
+    assert pdf.startswith(b"%PDF")
+    assert ("Payment:", "Cash") in info_rows
+
+
 def test_format_due_date_renders_date_only():
     from app.documents.routes import _format_due_date
 
