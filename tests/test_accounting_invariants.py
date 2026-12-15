@@ -569,6 +569,139 @@ class TestJournalPostingFunction:
             )
 
 
+async def test_create_expense_with_store_posts_journal():
+    import importlib.util
+    from pathlib import Path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    migration_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "e4f6a8c0d2b1_drop_stale_post_journal_overload.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "drop_stale_post_journal_overload", migration_path
+    )
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    engine = create_async_engine(os.environ["DATABASE_URL"])
+    try:
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                tenant_id = await connection.scalar(text("SELECT id FROM tenants LIMIT 1"))
+                if tenant_id is None:
+                    pytest.skip("no tenant seeded")
+
+                await connection.execute(
+                    text(
+                        """
+                        SELECT set_config('app.business_id', :tenant_id, true),
+                               set_config('app.user_id', :tenant_id, true),
+                               set_config('app.role', 'admin', true)
+                        """
+                    ),
+                    {"tenant_id": str(tenant_id)},
+                )
+
+                can_drop_overload = await connection.scalar(
+                    text(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM pg_proc p
+                            WHERE p.oid = to_regprocedure(
+                                'fn_post_journal(uuid,uuid,text,jsonb,uuid,varchar,uuid)'
+                            )
+                              AND p.proowner = (
+                                  SELECT oid FROM pg_roles WHERE rolname = current_user
+                              )
+                        ) OR (
+                            SELECT rolsuper FROM pg_roles WHERE rolname = current_user
+                        )
+                        """
+                    )
+                )
+                if not can_drop_overload:
+                    pytest.skip(
+                        "configured PostgreSQL role cannot apply the journal overload migration"
+                    )
+
+                def apply_overload_cleanup(sync_connection):
+                    context = MigrationContext.configure(sync_connection)
+                    with Operations.context(context):
+                        migration.upgrade()
+
+                await connection.run_sync(apply_overload_cleanup)
+
+                store_id = await connection.scalar(
+                    text("SELECT id FROM stores WHERE tenant_id = :tenant_id LIMIT 1"),
+                    {"tenant_id": tenant_id},
+                )
+                created_by = await connection.scalar(
+                    text("SELECT id FROM users WHERE tenant_id = :tenant_id LIMIT 1"),
+                    {"tenant_id": tenant_id},
+                )
+                required_accounts = (
+                    await connection.execute(
+                        text(
+                            """
+                            SELECT code FROM chart_of_accounts
+                            WHERE tenant_id = :tenant_id AND code IN ('1000', '5100')
+                            """
+                        ),
+                        {"tenant_id": tenant_id},
+                    )
+                ).scalars().all()
+                if store_id is None or created_by is None or set(required_accounts) != {
+                    "1000",
+                    "5100",
+                }:
+                    pytest.skip(
+                        "tenant needs a store, an expense creator, and seeded cash and rent accounts"
+                    )
+
+                expense = (
+                    await connection.execute(
+                        text(
+                            """
+                            SELECT * FROM fn_create_expense(
+                                :p_tenant_id, :p_category, :p_description, :p_amount,
+                                :p_expense_date, :p_created_by, :p_vendor,
+                                :p_receipt_url, :p_store_id
+                            )
+                            """
+                        ),
+                        {
+                            "p_tenant_id": tenant_id,
+                            "p_category": "rent",
+                            "p_description": "Journal overload regression",
+                            "p_amount": Decimal("1.00"),
+                            "p_expense_date": "2099-12-15",
+                            "p_created_by": created_by,
+                            "p_vendor": None,
+                            "p_receipt_url": None,
+                            "p_store_id": store_id,
+                        },
+                    )
+                ).mappings().one()
+
+                assert expense["journal_id"] is not None
+                assert await connection.scalar(
+                    text("SELECT store_id FROM journals WHERE id = :journal_id"),
+                    {"journal_id": expense["journal_id"]},
+                ) == store_id
+            finally:
+                await transaction.rollback()
+    finally:
+        await engine.dispose()
+
+
 async def test_posting_guardrails_reject_direct_or_unbalanced_posts():
     import importlib.util
     from pathlib import Path
