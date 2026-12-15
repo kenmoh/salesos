@@ -223,6 +223,13 @@ class WalletOut(BaseModel):
     updated_at: datetime
 
 
+class WalletDebtSettlementOut(BaseModel):
+    amount_paid: Decimal
+    remaining_debt: Decimal
+    wallet_balance: Decimal
+    currency: str
+
+
 class WalletTransactionOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

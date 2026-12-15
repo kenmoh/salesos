@@ -173,6 +173,8 @@ async def apply_wallet_debt_payment(
     *,
     subscription: MerchantSubscription,
     wallet: TenantWallet,
+    payment_source: str = "wallet auto debit",
+    actor_id: UUID | None = None,
 ) -> Decimal:
     """Use available wallet funds to reduce accrued transaction debt."""
     debt = money(subscription.accrued_debt)
@@ -188,7 +190,8 @@ async def apply_wallet_debt_payment(
             entry_type="payment",
             amount=amount,
             currency=wallet.currency,
-            description="Accrued transaction debt cleared by wallet auto debit",
+            description=f"Accrued transaction debt cleared by {payment_source}",
+            actor_id=actor_id,
         )
     )
     session.add(
@@ -197,7 +200,7 @@ async def apply_wallet_debt_payment(
             wallet_id=wallet.id,
             entry_type="debt_clearance",
             amount=amount,
-            description="Cleared accrued transaction debt by wallet auto debit",
+            description=f"Cleared accrued transaction debt by {payment_source}",
         )
     )
     await session.flush()

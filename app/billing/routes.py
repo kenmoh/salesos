@@ -60,6 +60,7 @@ from app.billing.schemas import (
     SubscriptionOut,
     WalletFundLinkRequest,
     WalletFundRequest,
+    WalletDebtSettlementOut,
     WalletOut,
     WalletTransactionOut,
     BillableTransactionOut,
@@ -726,6 +727,50 @@ async def tenant_list_wallet_transactions(ctx: DbTenantDep):
         .limit(100)
     )
     return result.scalars().all()
+
+
+@tenant_billing_router.post(
+    "/billing/wallet/settle-debt",
+    response_model=WalletDebtSettlementOut,
+)
+async def tenant_settle_debt_from_wallet(ctx: DbTenantDep):
+    tenant_id = UUID(ctx.user.business_id)
+    subscription_result = await ctx.session.execute(
+        select(MerchantSubscription)
+        .where(MerchantSubscription.tenant_id == tenant_id)
+        .with_for_update()
+    )
+    subscription = subscription_result.scalar_one_or_none()
+    if not subscription or subscription.accrued_debt <= 0:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "nothing_pending")
+
+    wallet_result = await ctx.session.execute(
+        select(TenantWallet)
+        .where(TenantWallet.tenant_id == tenant_id)
+        .with_for_update()
+    )
+    wallet = wallet_result.scalar_one_or_none()
+    if wallet is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Wallet not found")
+    if wallet.balance <= 0:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "insufficient_wallet_balance",
+        )
+
+    amount_paid = await invoice_service.apply_wallet_debt_payment(
+        ctx.session,
+        subscription=subscription,
+        wallet=wallet,
+        payment_source="manual wallet payment",
+        actor_id=UUID(ctx.user.user_id),
+    )
+    return {
+        "amount_paid": amount_paid,
+        "remaining_debt": subscription.accrued_debt,
+        "wallet_balance": wallet.balance,
+        "currency": wallet.currency,
+    }
 
 
 @tenant_billing_router.post(

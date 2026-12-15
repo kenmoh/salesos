@@ -9836,6 +9836,7 @@ async def create_document(
         including ``id``, ``doc_number``, ``doc_type``, ``status``,
         ``total``, and ``created_at``.
     """
+    from app.documents.customer_linking import get_or_create_document_customer
     from app.documents.schemas import DocumentCreateCommand, DocumentItemLine
     from app.documents.service import plan_document_creation
     from app.documents.repository import (
@@ -9867,12 +9868,22 @@ async def create_document(
 
         tenant = UUID(tenant_id)
         item_lines = await _resolve_document_item_lines(session, tenant, items)
+        resolved_customer_id = await get_or_create_document_customer(
+            session,
+            tenant_id=tenant,
+            doc_type=doc_type,
+            customer_id=UUID(customer_id) if customer_id else None,
+            name=customer_name,
+            email=customer_email,
+            phone=customer_phone,
+            address=customer_address,
+        )
 
         command = DocumentCreateCommand(
             tenant_id=tenant,
             actor_id=UUID(actor_id),
             doc_type=doc_type,
-            customer_id=UUID(customer_id) if customer_id else None,
+            customer_id=resolved_customer_id,
             customer_name=customer_name,
             customer_email=customer_email,
             customer_phone=customer_phone,

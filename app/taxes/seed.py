@@ -2,6 +2,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .calc import default_account_for
 from .models import Tax
 from .repository import list_taxes
 
@@ -24,6 +25,7 @@ async def seed_default_taxes(tenant_id: UUID, session: AsyncSession) -> None:
         tenant_id=tenant_id,
         name="VAT",
         rate=7.50,
+        account_code=default_account_for("VAT"),
         is_active=True,
     )
     session.add(vat)

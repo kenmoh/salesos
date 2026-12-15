@@ -15,6 +15,7 @@ Move tenant billing checkout from Flutterwave to Paystack for plan upgrades, acc
 - Add `BILLING_PAYMENT_PROVIDER` and the Paystack API and webhook signing settings used by the application to `.env.example`. Keep Flutterwave settings because other flows and the optional billing provider still depend on them.
 - Keep the dashboard webhook endpoint separate from the browser callback page; reuse the existing payment status page for checkout redirects.
 - Show pending tenant billing intents in the mobile billing screen, allow checkout links to be reopened, and refresh payment data when returning from checkout.
+- Allow tenants to apply their existing wallet balance toward accrued transaction debt without using an external checkout.
 
 ### Acceptance Criteria
 - Each in-scope billing flow creates a checkout link through the configured provider and stores its reference, URL, and provider marker against its existing payment intent.
@@ -25,6 +26,8 @@ Move tenant billing checkout from Flutterwave to Paystack for plan upgrades, acc
 - Failed, invalid, mismatched, or duplicate events do not apply a billing change.
 - Existing wallet renewal behavior and out-of-scope Flutterwave flows continue to work.
 - Mobile users can view pending plan-upgrade, debt-settlement, and wallet-funding intents and reopen their checkout links.
+- Wallet-funded debt settlement updates the wallet and outstanding transaction debt together, and never applies more than the available wallet balance or debt owed.
+- Tenants can trigger wallet debt settlement from both web and mobile billing screens and see the updated debt and wallet balance.
 
 # Technical Design
 
@@ -44,6 +47,8 @@ Move tenant billing checkout from Flutterwave to Paystack for plan upgrades, acc
 Add the Paystack service using the asynchronous HTTP client pattern in `app/common/flutterwave_service.py`. It will initialize hosted transactions, verify transaction references, and validate Paystack webhook signatures. Convert NGN amounts to Paystack's minor currency unit for requests, then compare verified amount and currency against the intent before settlement.
 
 Route only plan-upgrade, debt-settlement, and wallet-funding link creation through the selected provider. Add a Paystack webhook endpoint alongside the existing Flutterwave route; after signature and transaction verification, reuse the typed settlement functions in `app/common/bridge.py`. Preserve event deduplication and avoid marking an intent complete when transaction verification fails. Record the provider on each intent so a later setting change does not change how an existing link is verified. Keep the dashboard webhook URL distinct from the existing browser callback page, which must recognize Paystack's `reference` redirect parameter.
+
+Expose an authenticated tenant action to apply the existing wallet balance to accrued transaction debt immediately. Lock the tenant's wallet and subscription while applying the payment, reuse the existing wallet debt payment ledger operation, and return the amount applied with the remaining debt and wallet balance. Add the action to the web and mobile billing screens and refresh their billing queries after success.
 
 ### Data Models / Contracts
 - Reuse `PaymentIntent.gateway_reference`, `authorization_url`, `amount`, `currency`, `status`, and `intent_metadata`; include a Paystack provider marker in metadata for billing intents.
@@ -73,6 +78,8 @@ graph LR
 - Modify `app/payments/routes.py` to register and process the Paystack webhook while retaining the Flutterwave webhook.
 - Extend `tests/test_api_routes.py`, `tests/test_billing.py`, `tests/test_billing_settlement.py`, and `tests/test_config_production_validation.py` for the provider and migration behavior.
 - Modify `sell_moh_app/src/api/billing.ts` and `sell_moh_app/src/app/(tabs)/(more)/billing.tsx` to fetch and display pending billing intents in the established mobile billing style.
+- Modify `app/billing/routes.py`, `app/billing/schemas.py`, and `app/billing/invoices.py` to support immediate tenant wallet debt settlement.
+- Modify the tenant billing API, query hooks, and page in `sellmoh-admin` and the billing API and screen in `sell_moh_app` to expose wallet debt settlement.
 
 # Testing
 
@@ -91,6 +98,7 @@ Use the existing pytest and async route-test patterns. Mock Paystack HTTP respon
 - Confirm failed events do not credit wallets, clear debt, or activate plans.
 - Confirm current wallet-based renewal and Flutterwave webhook tests remain valid.
 - Confirm the mobile screen loads pending intents, opens a selected checkout link, and refreshes billing data after returning to the app.
+- Confirm wallet debt settlement applies only available funds, records the wallet transaction and debt ledger entry, and refreshes both billing screens.
 
 # Delivery Steps
 
@@ -138,3 +146,10 @@ Mobile users can see outstanding billing checkout intents and reopen a link, wit
 - Provide a continue action for available checkout URLs and loading, error, and empty states.
 - Refresh pending payments and relevant billing data when the app returns from external checkout.
 - Validate with the mobile app's typecheck or lint command and focused interaction checks.
+
+### * Step 7: Settle transaction debt from wallet balance
+Tenants can use their existing wallet funds to reduce accrued transaction debt on demand from web or mobile without starting an external payment.
+- Add a tenant scoped endpoint that applies available wallet funds to outstanding transaction debt using the existing billing and wallet records.
+- Add an action to the web and mobile billing screens, and refresh the displayed debt and wallet balance after settlement.
+- Keep wallet debit and debt reduction atomic, prevent balances below zero, and retain the existing external debt settlement flow.
+- Cover full settlement, partial settlement, insufficient wallet balance, no outstanding debt, and repeated requests with focused tests.

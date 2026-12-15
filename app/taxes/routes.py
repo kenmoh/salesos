@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.dependencies import DbTenantDep, require_permission
 from app.core.responses import DataResponse, ok
+from app.taxes.calc import account_code_for
 
 from sqlalchemy import select
 
@@ -65,12 +66,13 @@ async def list_taxes(ctx: DbTenantDep, include_inactive: bool = False):
     dependencies=[Depends(require_permission("taxes:manage"))],
 )
 async def create_tax(payload: TaxCreateCommand, ctx: DbTenantDep):
-    await _require_account(ctx, payload.account_code)
+    account_code = account_code_for(payload.name, payload.account_code)
+    await _require_account(ctx, account_code)
     command = TaxCreateCommand(
         tenant_id=ctx.user.business_id,
         name=payload.name,
         rate=payload.rate,
-        account_code=payload.account_code,
+        account_code=account_code,
     )
     result, tax = plan_create_tax(command)
     await repo.create_tax(ctx.session, tax)
@@ -83,7 +85,23 @@ async def create_tax(payload: TaxCreateCommand, ctx: DbTenantDep):
     dependencies=[Depends(require_permission("taxes:manage"))],
 )
 async def update_tax(tax_id: UUID, payload: TaxUpdateCommand, ctx: DbTenantDep):
-    await _require_account(ctx, payload.account_code)
+    current = await ctx.session.execute(
+        select(Tax).where(
+            Tax.id == tax_id,
+            Tax.tenant_id == ctx.user.business_id,
+        )
+    )
+    existing = current.scalar_one_or_none()
+    if not existing:
+        raise HTTPException(404, "Tax type not found")
+    effective_name = payload.name if payload.name is not None else existing.name
+    effective_code = (
+        payload.account_code
+        if payload.account_code is not None
+        else existing.account_code
+    )
+    if payload.name is not None or payload.account_code is not None:
+        await _require_account(ctx, account_code_for(effective_name, effective_code))
     tax = await repo.update_tax(
         ctx.session,
         tax_id,

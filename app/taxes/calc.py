@@ -26,29 +26,31 @@ DEFAULT_TAX_ACCOUNT = "2400"
 #: Liability account for tax that is, by name, value added tax.
 VAT_PAYABLE = "2300"
 
-#: Names we treat as VAT when deciding the default account at creation time.
-#: Only ever consulted while creating a tax, never while posting: the account
-#: is stored on the tax and read back.
+#: Names that always belong to VAT Payable, regardless of a legacy account
+#: code saved on the tax.
 _VAT_NAMES = frozenset({"vat", "valueaddedtax", "vatpayable"})
 
 
 def default_account_for(name: str) -> str:
-    """Pick the liability account for a newly created tax.
-
-    The name is the only identifier a tax has, so it is the only thing to go
-    on -- and this is a default the creator can override, not a rule the ledger
-    re-derives later.
-    """
+    """Return the standard liability account for a tax name."""
     # Letters only, so "VAT (7.5%)" and "VAT" resolve the same way while
     # "Vatable services" does not.
     normalized = "".join(ch for ch in (name or "").lower() if ch.isalpha())
     return VAT_PAYABLE if normalized in _VAT_NAMES else DEFAULT_TAX_ACCOUNT
 
 
+def account_code_for(name: str, account_code: str | None = None) -> str:
+    """Resolve VAT by name and preserve configured accounts for other taxes."""
+    if default_account_for(name) == VAT_PAYABLE:
+        return VAT_PAYABLE
+    return str(account_code) if account_code else DEFAULT_TAX_ACCOUNT
+
+
 def account_for(tax: dict) -> str:
-    """Read the liability account off a tax dict, falling back to the default."""
-    code = tax.get("account_code")
-    return str(code) if code else DEFAULT_TAX_ACCOUNT
+    """Resolve the liability account for a tax calculation input."""
+    return account_code_for(
+        str(tax.get("name") or ""), tax.get("account_code")
+    )
 
 
 @dataclass

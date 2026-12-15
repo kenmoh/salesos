@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 
 import app.billing.routes as billing_routes
 from app.billing.routes import platform_update_plan
@@ -30,6 +31,17 @@ class _Session:
 
     async def flush(self):
         pass
+
+
+def test_tenant_wallet_debt_settlement_route_is_registered():
+    route = next(
+        route
+        for route in billing_routes.tenant_billing_router.routes
+        if route.endpoint is billing_routes.tenant_settle_debt_from_wallet
+    )
+
+    assert route.path == "/billing/wallet/settle-debt"
+    assert route.methods == {"POST"}
 
 
 @pytest.mark.asyncio
@@ -120,3 +132,113 @@ async def test_tenant_list_pending_payments_returns_billing_intents_for_tenant(m
     ]
     query = session.execute.await_args.args[0]
     assert str(tenant_id) in {str(value) for value in query.compile().params.values()}
+
+
+@pytest.mark.asyncio
+async def test_tenant_settle_debt_from_wallet_applies_available_balance_once():
+    tenant_id = uuid4()
+    subscription = SimpleNamespace(
+        tenant_id=tenant_id,
+        accrued_debt=Decimal("150.00"),
+    )
+    wallet = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=tenant_id,
+        balance=Decimal("80.00"),
+        currency="NGN",
+    )
+    session = MagicMock()
+    session.execute = AsyncMock(
+        side_effect=[
+            _Result(subscription),
+            _Result(wallet),
+            _Result(subscription),
+            _Result(wallet),
+        ]
+    )
+    session.add = MagicMock()
+    session.flush = AsyncMock()
+    ctx = SimpleNamespace(
+        user=SimpleNamespace(business_id=str(tenant_id), user_id=str(uuid4())),
+        session=session,
+    )
+
+    result = await billing_routes.tenant_settle_debt_from_wallet(ctx)
+
+    assert result == {
+        "amount_paid": Decimal("80.00"),
+        "remaining_debt": Decimal("70.00"),
+        "wallet_balance": Decimal("0.00"),
+        "currency": "NGN",
+    }
+    assert subscription.accrued_debt == Decimal("70.00")
+    assert wallet.balance == Decimal("0.00")
+    assert session.add.call_count == 2
+    for call in session.execute.await_args_list[:2]:
+        statement = call.args[0]
+        assert statement._for_update_arg is not None
+        assert str(tenant_id) in {
+            str(value) for value in statement.compile().params.values()
+        }
+
+    with pytest.raises(HTTPException) as exc_info:
+        await billing_routes.tenant_settle_debt_from_wallet(ctx)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "insufficient_wallet_balance"
+    assert session.add.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_tenant_settle_debt_from_wallet_rejects_empty_wallet():
+    tenant_id = uuid4()
+    subscription = SimpleNamespace(
+        tenant_id=tenant_id,
+        accrued_debt=Decimal("150.00"),
+    )
+    wallet = SimpleNamespace(
+        id=uuid4(),
+        tenant_id=tenant_id,
+        balance=Decimal("0.00"),
+        currency="NGN",
+    )
+    session = MagicMock()
+    session.execute = AsyncMock(
+        side_effect=[_Result(subscription), _Result(wallet)]
+    )
+    ctx = SimpleNamespace(
+        user=SimpleNamespace(business_id=str(tenant_id)),
+        session=session,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await billing_routes.tenant_settle_debt_from_wallet(ctx)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "insufficient_wallet_balance"
+    assert subscription.accrued_debt == Decimal("150.00")
+    assert wallet.balance == Decimal("0.00")
+
+
+@pytest.mark.asyncio
+async def test_tenant_settle_debt_from_wallet_rejects_when_no_debt_is_due():
+    tenant_id = uuid4()
+    subscription = SimpleNamespace(
+        tenant_id=tenant_id,
+        accrued_debt=Decimal("0.00"),
+    )
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=_Result(subscription))
+    session.add = MagicMock()
+    ctx = SimpleNamespace(
+        user=SimpleNamespace(business_id=str(tenant_id)),
+        session=session,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await billing_routes.tenant_settle_debt_from_wallet(ctx)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "nothing_pending"
+    session.execute.assert_awaited_once()
+    session.add.assert_not_called()

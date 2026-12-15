@@ -28,11 +28,12 @@ Improve journal validation, transaction dates, store attribution, payment retrie
   - [x] Transaction dates and store attribution (AC-3, AC-5)
   - [x] Atomic, idempotent AR and AP payments (AC-1, AC-2, AC-5, AC-6)
   - [x] Classified reports, audit events, and regression coverage (AC-3, AC-4, AC-8)
+  - [x] Pending invoice settlement, linked receipts, and bounded event recovery (invoice receipt AC-1–AC-8)
 - [x] Verify it: `/check verify accounting integrity improvements`
 - [x] Test it: `/test accounting integrity improvements`
 - [ ] Review it (fresh model): `/check review accounting integrity improvements`
 - [ ] Document it: `/document accounting integrity improvements`
-Spec [0001](../specs/0001-accounting-integrity/index.md) · code in `app/accounting/`, `app/worker/handlers/documents.py`, `alembic/versions/`, and `tests/`
+Spec [0001](../specs/0001-accounting-integrity/index.md) · [invoice payment receipts](../specs/0001-accounting-integrity/0002-invoice-paid-receipt.md) · code in `app/accounting/`, `app/documents/`, `app/common/messagebus/`, `app/common/pdf_service.py`, `app/worker/handlers/documents.py`, `alembic/versions/`, and `tests/`
 
 ## Platform
 

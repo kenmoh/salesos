@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from app.common import bridge
+from app.billing.invoices import apply_wallet_debt_payment
 
 
 @pytest.mark.asyncio
@@ -51,6 +52,42 @@ async def test_billing_settlement_preserves_debt_accrued_after_link_creation():
         )
 
     assert subscription.accrued_debt == Decimal("25.00")
+
+
+@pytest.mark.asyncio
+async def test_wallet_debt_payment_uses_at_most_the_outstanding_debt():
+    tenant_id = uuid4()
+    subscription = SimpleNamespace(
+        tenant_id=tenant_id,
+        accrued_debt=Decimal("60.00"),
+    )
+    wallet = SimpleNamespace(
+        id=uuid4(),
+        balance=Decimal("100.00"),
+        currency="NGN",
+    )
+    session = MagicMock()
+    session.add = MagicMock()
+    session.flush = AsyncMock()
+    actor_id = uuid4()
+
+    amount = await apply_wallet_debt_payment(
+        session,
+        subscription=subscription,
+        wallet=wallet,
+        payment_source="tenant request",
+        actor_id=actor_id,
+    )
+
+    assert amount == Decimal("60.00")
+    assert subscription.accrued_debt == Decimal("0.00")
+    assert wallet.balance == Decimal("40.00")
+    entries = [call.args[0] for call in session.add.call_args_list]
+    assert len(entries) == 2
+    assert {entry.entry_type for entry in entries} == {"payment", "debt_clearance"}
+    assert all(entry.amount == Decimal("60.00") for entry in entries)
+    assert entries[0].actor_id == actor_id
+    session.flush.assert_awaited_once()
 
 
 @pytest.mark.asyncio

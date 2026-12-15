@@ -2163,11 +2163,37 @@ class TestAccounting:
         assert "data" in resp.json()
 
     async def test_profit_and_loss(self, client):
-        resp = await client.get(
-            f"{self.ROUTE}/profit-and-loss?from_date=2024-01-01&to_date=2024-12-31"
-        )
+        from app.accounting import routes as accounting
+
+        expected = {
+            "revenue": [
+                {
+                    "account_id": str(uuid4()),
+                    "account_code": "4000",
+                    "account_name": "Sales Revenue",
+                    "amount": 1250,
+                }
+            ],
+            "expenses": [
+                {
+                    "account_id": str(uuid4()),
+                    "account_code": "5000",
+                    "account_name": "Cost of Goods Sold",
+                    "amount": 450,
+                }
+            ],
+            "total_revenue": 1250,
+            "total_expenses": 450,
+        }
+        with patch.object(
+            accounting.rpc, "profit_and_loss", new=AsyncMock(return_value=expected)
+        ):
+            resp = await client.get(
+                f"{self.ROUTE}/profit-and-loss?from_date=2024-01-01&to_date=2024-12-31"
+            )
+
         assert resp.status_code == 200
-        assert "data" in resp.json()
+        assert resp.json()["data"] == expected
 
     async def test_commission(self, client):
         resp = await client.get(f"{self.ROUTE}/commission")
@@ -2960,6 +2986,23 @@ class TestDocuments:
             )
         assert resp.status_code == 201
         assert create_document.await_args.kwargs["customer_id"] == customer_id
+
+    async def test_create_document_rejects_conflicting_customer_contacts(self, client):
+        with patch(
+            "app.documents.routes.create_document",
+            new=AsyncMock(side_effect=ValueError("customer_contact_conflict")),
+        ):
+            resp = await client.post(
+                self.ROUTE,
+                json={
+                    "doc_type": "invoice",
+                    "customer_name": "Ada",
+                    "customer_email": "ada@example.com",
+                    "items": [{"description": "Item", "qty": 1, "unit_price": 10}],
+                },
+            )
+
+        assert resp.status_code == 409
 
     async def test_list_documents_filters_by_customer(self, client):
         customer_id = str(uuid4())

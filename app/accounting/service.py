@@ -28,7 +28,7 @@ from datetime import UTC, date, datetime
 from uuid import UUID, uuid4
 
 from app.common.events.outbox import OutboxWrite
-from app.taxes.calc import DEFAULT_TAX_ACCOUNT
+from app.taxes.calc import account_code_for
 
 from .events import journal_posted_event
 from .models import (
@@ -858,7 +858,9 @@ def plan_sale_journal(
         if tax_lines:
             grouped: dict[str, dict] = {}
             for line in tax_lines:
-                code = str(line.get("account_code") or DEFAULT_TAX_ACCOUNT)
+                code = account_code_for(
+                    str(line.get("name") or ""), line.get("account_code")
+                )
                 bucket = grouped.setdefault(code, {"amount": 0.0, "names": []})
                 bucket["amount"] = round(
                     bucket["amount"] + float(line.get("amount") or 0), 2

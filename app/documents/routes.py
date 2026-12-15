@@ -17,6 +17,7 @@ from app.auth.schemas.responses import (
 )
 from app.common.scope_cache import (
     ACCOUNTING,
+    CUSTOMERS,
     DOCUMENTS,
     REPORTS,
     SALES,
@@ -93,8 +94,17 @@ async def create_document_endpoint(payload: DocumentCreate, ctx: DbTenantDep):
                     "outstanding subscription charges before creating a document."
                 ),
             )
+        if str(exc) == "customer_contact_conflict":
+            raise HTTPException(
+                status_code=409,
+                detail="Customer contact details match conflicting customer records",
+            )
         raise
-    await scope_bump(ctx.user.business_id, TENANT_SCOPE, (DOCUMENTS, ACCOUNTING, REPORTS))
+    await scope_bump(
+        ctx.user.business_id,
+        TENANT_SCOPE,
+        (CUSTOMERS, DOCUMENTS, ACCOUNTING, REPORTS),
+    )
     return result
 
 

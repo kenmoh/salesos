@@ -1280,13 +1280,15 @@ async def get_taxes_owed(
     come from the ledger itself and can never disagree with what a later
     posting would refund: ``still_owed`` is exactly what remains, and the
     remittance route refuses an amount past it -- a second remittance of tax
-    that already left the books is refused, not silently re-paid.
+    that already left the books is refused, not silently re-paid. VAT
+    reclassification journals transfer collected and remitted totals between
+    liability accounts without counting the transfer as a new tax event.
 
     With ``store_id``, only journals tagged with that store count: liabilities
     with no store are invisible to it, which is the store-switcher contract
     elsewhere in accounting.
     """
-    from app.taxes.calc import DEFAULT_TAX_ACCOUNT
+    from app.taxes.calc import account_code_for
     from app.taxes.models import Tax
 
     rows = (
@@ -1297,7 +1299,7 @@ async def get_taxes_owed(
 
     codes: dict[str, set[str]] = {}
     for tax in rows:
-        code = tax.account_code or DEFAULT_TAX_ACCOUNT
+        code = account_code_for(tax.name, tax.account_code)
         codes.setdefault(code, set()).add(tax.name)
     if not codes:
         return []
@@ -1309,10 +1311,6 @@ async def get_taxes_owed(
         if account is None:
             continue
 
-        remittance_filter = [Journal.reference_type == "tax_remittance"]
-        if store_id is not None:
-            remittance_filter.append(Journal.store_id == store_id)
-
         base = (
             select(
                 func.coalesce(func.sum(JournalEntry.credit), 0).label("credits"),
@@ -1321,8 +1319,8 @@ async def get_taxes_owed(
                     func.sum(
                         case(
                             (
-                                JournalEntry.journal_id.in_(
-                                    select(Journal.id).where(*remittance_filter)
+                                Journal.reference_type.in_(
+                                    ("tax_remittance", "vat_remittance_reclassification")
                                 ),
                                 JournalEntry.debit,
                             ),
@@ -1331,6 +1329,32 @@ async def get_taxes_owed(
                     ),
                     0,
                 ).label("debits_remittance"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                Journal.reference_type
+                                == "vat_collection_reclassification",
+                                JournalEntry.debit,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("debits_collection_reclassification"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                Journal.reference_type
+                                == "vat_remittance_reclassification",
+                                JournalEntry.credit,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("credits_remittance_reclassification"),
             )
             .select_from(JournalEntry)
             .join(Journal, JournalEntry.journal_id == Journal.id)
@@ -1343,9 +1367,15 @@ async def get_taxes_owed(
         if store_id is not None:
             base = base.where(Journal.store_id == store_id)
         totals = (await session.execute(base)).one()
-        collected = float(totals.credits)
-        remitted = float(totals.debits_remittance)
-        still_owed = collected - float(totals.debits_all)
+        collected = float(
+            totals.credits
+            - totals.debits_collection_reclassification
+            - totals.credits_remittance_reclassification
+        )
+        remitted = float(
+            totals.debits_remittance - totals.credits_remittance_reclassification
+        )
+        still_owed = float(totals.credits - totals.debits_all)
         lines.append(
             {
                 "account_code": code,

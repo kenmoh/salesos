@@ -31,13 +31,15 @@ from tests.test_api_routes import ALL_PERMISSIONS
 NOW = datetime.now(UTC)
 
 
-async def _seed(chart, tenant, reference_type, entries, store_id=None):
-    await chart.execute(
+async def _seed(
+    chart, tenant, reference_type, entries, store_id=None, reference_id=None
+):
+    result = await chart.execute(
         text(
             """
             SELECT fn_post_journal(
                 :tenant_id, NULL, :description, CAST(:entries AS jsonb),
-                NULL, :reference_type, :store_id, :accounting_date
+                :reference_id, :reference_type, :store_id, :accounting_date
             )
             """
         ),
@@ -55,11 +57,13 @@ async def _seed(chart, tenant, reference_type, entries, store_id=None):
                     for account_id, _code, debit, credit, _type, _amount in entries
                 ]
             ),
+            "reference_id": reference_id,
             "reference_type": reference_type,
             "store_id": store_id,
             "accounting_date": NOW.date(),
         },
     )
+    return result.scalar_one()
 
 
 class TestRemittanceTracking:
@@ -294,6 +298,189 @@ class TestRemittanceTracking:
                         to_date=today - timedelta(days=3),
                     )
                     assert old_only["total"] == 0
+                finally:
+                    await transaction.rollback()
+        finally:
+            await engine.dispose()
+
+    async def test_legacy_vat_and_other_taxes_report_as_separate_accounts(
+        self, engine: AsyncEngine
+    ):
+        from app.accounting.repository import get_taxes_owed
+
+        tenant = uuid4()
+        vat_account_id, other_account_id, cash_account_id = uuid4(), uuid4(), uuid4()
+        try:
+            make_session = async_sessionmaker(engine, expire_on_commit=False)
+            async with make_session() as session:
+                transaction = await session.begin()
+                try:
+                    for account_id, code, name in (
+                        (vat_account_id, "2300", "VAT Payable"),
+                        (other_account_id, "2400", "Other Taxes Payable"),
+                        (cash_account_id, "1000", "Cash"),
+                    ):
+                        await session.execute(
+                            insert(ChartOfAccount).values(
+                                id=account_id,
+                                tenant_id=tenant,
+                                code=code,
+                                name=name,
+                                account_type=("asset" if code == "1000" else "liability"),
+                                status="active",
+                            )
+                        )
+                    await session.execute(
+                        insert(Tax).values(
+                            id=uuid4(),
+                            tenant_id=tenant,
+                            name="VAT",
+                            rate=7.5,
+                            account_code="2400",
+                            is_active=True,
+                        )
+                    )
+                    await session.execute(
+                        insert(Tax).values(
+                            id=uuid4(),
+                            tenant_id=tenant,
+                            name="Environmental levy",
+                            rate=5,
+                            account_code=None,
+                            is_active=True,
+                        )
+                    )
+                    await _seed(
+                        session,
+                        tenant,
+                        "sale",
+                        [
+                            (vat_account_id, "2300", 0, 100, "liability", -100),
+                            (other_account_id, "2400", 0, 50, "liability", -50),
+                            (cash_account_id, "1000", 150, 0, "asset", 150),
+                        ],
+                    )
+                    await set_rls_context(
+                        session, str(uuid4()), str(tenant), "owner"
+                    )
+
+                    lines = await get_taxes_owed(session, tenant)
+
+                    by_code = {line["account_code"]: line for line in lines}
+                    assert by_code["2300"]["tax_names"] == ["VAT"]
+                    assert by_code["2300"]["collected"] == 100
+                    assert by_code["2400"]["tax_names"] == ["Environmental levy"]
+                    assert by_code["2400"]["collected"] == 50
+                finally:
+                    await transaction.rollback()
+        finally:
+            await engine.dispose()
+
+    async def test_reclassification_journals_preserve_collected_and_remitted_totals(
+        self, engine: AsyncEngine
+    ):
+        from app.accounting.repository import get_taxes_owed
+
+        tenant = uuid4()
+        vat_account_id, other_account_id, cash_account_id = uuid4(), uuid4(), uuid4()
+        source_sale_id = uuid4()
+        try:
+            make_session = async_sessionmaker(engine, expire_on_commit=False)
+            async with make_session() as session:
+                transaction = await session.begin()
+                try:
+                    for account_id, code, name, account_type in (
+                        (vat_account_id, "2300", "VAT Payable", "liability"),
+                        (
+                            other_account_id,
+                            "2400",
+                            "Other Taxes Payable",
+                            "liability",
+                        ),
+                        (cash_account_id, "1000", "Cash", "asset"),
+                    ):
+                        await session.execute(
+                            insert(ChartOfAccount).values(
+                                id=account_id,
+                                tenant_id=tenant,
+                                code=code,
+                                name=name,
+                                account_type=account_type,
+                                status="active",
+                            )
+                        )
+                    await session.execute(
+                        insert(Tax).values(
+                            id=uuid4(),
+                            tenant_id=tenant,
+                            name="VAT",
+                            rate=7.5,
+                            account_code="2300",
+                            is_active=True,
+                        )
+                    )
+                    await session.execute(
+                        insert(Tax).values(
+                            id=uuid4(),
+                            tenant_id=tenant,
+                            name="Environmental levy",
+                            rate=5,
+                            account_code="2400",
+                            is_active=True,
+                        )
+                    )
+                    await _seed(
+                        session,
+                        tenant,
+                        "sale",
+                        [
+                            (other_account_id, "2400", 0, 150, "liability", -150),
+                            (cash_account_id, "1000", 150, 0, "asset", 150),
+                        ],
+                        reference_id=source_sale_id,
+                    )
+                    await _seed(
+                        session,
+                        tenant,
+                        "vat_collection_reclassification",
+                        [
+                            (other_account_id, "2400", 100, 0, "liability", 100),
+                            (vat_account_id, "2300", 0, 100, "liability", -100),
+                        ],
+                        reference_id=source_sale_id,
+                    )
+                    remittance_id = await _seed(
+                        session,
+                        tenant,
+                        "tax_remittance",
+                        [
+                            (other_account_id, "2400", 80, 0, "liability", 80),
+                            (cash_account_id, "1000", 0, 80, "asset", -80),
+                        ],
+                    )
+                    await _seed(
+                        session,
+                        tenant,
+                        "vat_remittance_reclassification",
+                        [
+                            (vat_account_id, "2300", 50, 0, "liability", 50),
+                            (other_account_id, "2400", 0, 50, "liability", -50),
+                        ],
+                        reference_id=remittance_id,
+                    )
+                    await set_rls_context(
+                        session, str(uuid4()), str(tenant), "owner"
+                    )
+
+                    lines = await get_taxes_owed(session, tenant)
+
+                    by_code = {line["account_code"]: line for line in lines}
+                    assert by_code["2300"]["collected"] == 100
+                    assert by_code["2300"]["remitted"] == 50
+                    assert by_code["2300"]["still_owed"] == 50
+                    assert by_code["2400"]["collected"] == 50
+                    assert by_code["2400"]["remitted"] == 30
+                    assert by_code["2400"]["still_owed"] == 20
                 finally:
                     await transaction.rollback()
         finally:

@@ -3,6 +3,8 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.taxes.calc import account_code_for
+
 from .models import Tax
 
 
@@ -45,6 +47,7 @@ async def update_tax(
     for key, value in fields.items():
         if value is not None:
             setattr(tax, key, value)
+    tax.account_code = account_code_for(tax.name, tax.account_code)
     await session.flush()
     return tax
 

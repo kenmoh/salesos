@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.catalog.models import Product
+from app.taxes.calc import account_code_for
 from app.taxes.models import Tax
 
 
@@ -24,7 +25,7 @@ def _entry(tax: Tax, tax_inclusive: bool = False) -> dict:
         "id": str(tax.id),
         "name": tax.name,
         "rate": float(tax.rate),
-        "account_code": tax.account_code or "2400",
+        "account_code": account_code_for(tax.name, tax.account_code),
         "tax_inclusive": bool(tax_inclusive),
     }
 

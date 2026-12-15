@@ -54,26 +54,32 @@ async def dashboard_summary(
     prev_start = _days_ago(days * 2)
     prev_end = current_start
 
-    view = MvStoreSales if sid else MvDailySales
-
-    async def range_totals(view, start: date, end: date | None = None) -> tuple[float, int]:
-        conds = [view.tenant_id == tid, view.date >= start]
+    async def range_totals(
+        start: date, end: date | None = None
+    ) -> tuple[float, int, float, float]:
+        conds = [
+            Sale.tenant_id == tid,
+            Sale.status == "completed",
+            cast(Sale.created_at, Date) >= start,
+        ]
         if end is not None:
-            conds.append(view.date < end)
+            conds.append(cast(Sale.created_at, Date) < end)
         if sid:
-            conds.append(view.store_id == sid)
+            conds.append(Sale.store_id == sid)
         row = (
             await session.execute(
                 select(
-                    func.coalesce(func.sum(view.total_revenue), 0),
-                    func.coalesce(func.sum(view.total_sales), 0),
+                    func.coalesce(func.sum(Sale.total), 0),
+                    func.count(Sale.id),
+                    func.coalesce(func.sum(Sale.discount), 0),
+                    func.coalesce(func.sum(Sale.tax), 0),
                 ).where(*conds)
             )
         ).one()
-        return float(row[0]), int(row[1])
+        return float(row[0]), int(row[1]), float(row[2]), float(row[3])
 
-    cur_rev, cur_cnt = await range_totals(view, current_start)
-    prev_rev, prev_cnt = await range_totals(view, prev_start, prev_end)
+    cur_rev, cur_cnt, cur_disc, cur_tax = await range_totals(current_start)
+    prev_rev, prev_cnt, _, _ = await range_totals(prev_start, prev_end)
 
     cur_aov = round(cur_rev / cur_cnt, 2) if cur_cnt else 0
     prev_aov = round(prev_rev / prev_cnt, 2) if prev_cnt else 0
@@ -125,24 +131,8 @@ async def dashboard_summary(
         )
     ).scalar() or 0
 
-    coll_conds = [view.tenant_id == tid, view.date >= current_start]
-    if sid:
-        coll_conds.append(view.store_id == sid)
-    coll = (
-        await session.execute(
-            select(
-                func.coalesce(func.sum(view.total_revenue), 0),
-                func.coalesce(
-                    func.sum(view.total_revenue)
-                    + func.sum(view.total_discounts)
-                    + func.sum(view.total_tax),
-                    0,
-                ),
-            ).where(*coll_conds)
-        )
-    ).one()
-    paid = float(coll[0])
-    tot = float(coll[1]) if coll[1] else 1
+    paid = cur_rev
+    tot = cur_rev + cur_disc + cur_tax
     collection_rate = round(paid / tot * 100, 1) if tot else 0
 
     pending_docs = (
@@ -193,21 +183,33 @@ async def sales_summary(
     d_from = date.fromisoformat(from_date)
     d_to = date.fromisoformat(to_date)
 
-    view = MvStoreSales if sid else MvDailySales
-    conds = [view.tenant_id == tid, view.date >= d_from, view.date <= d_to]
+    period = cast(Sale.created_at, Date)
+    conds = [
+        Sale.tenant_id == tid,
+        Sale.status.in_(("completed", "voided")),
+        period >= d_from,
+        period <= d_to,
+    ]
     if sid:
-        conds.append(view.store_id == sid)
+        conds.append(Sale.store_id == sid)
 
     rows = await session.execute(
         select(
-            view.date.label("period"),
-            view.total_revenue.label("revenue"),
-            view.total_sales.label("sales_count"),
-            view.total_discounts.label("discount_total"),
-            view.total_tax.label("tax_total"),
+            period.label("period"),
+            func.coalesce(
+                func.sum(Sale.total).filter(Sale.status == "completed"), 0
+            ).label("revenue"),
+            func.count(Sale.id).filter(Sale.status == "completed").label("sales_count"),
+            func.coalesce(
+                func.sum(Sale.discount).filter(Sale.status == "completed"), 0
+            ).label("discount_total"),
+            func.coalesce(
+                func.sum(Sale.tax).filter(Sale.status == "completed"), 0
+            ).label("tax_total"),
         )
         .where(*conds)
-        .order_by(view.date)
+        .group_by(period)
+        .order_by(period)
     )
 
     items = []
@@ -636,23 +638,25 @@ async def profit_loss(
     d_from = date.fromisoformat(from_date)
     d_to = date.fromisoformat(to_date)
 
-    sales_view = MvStoreSales if sid else MvDailySales
+    sales_period = cast(Sale.created_at, Date)
     sales_conds = [
-        sales_view.tenant_id == tid,
-        sales_view.date >= d_from,
-        sales_view.date <= d_to,
+        Sale.tenant_id == tid,
+        Sale.status == "completed",
+        sales_period >= d_from,
+        sales_period <= d_to,
     ]
     if sid:
-        sales_conds.append(sales_view.store_id == sid)
+        sales_conds.append(Sale.store_id == sid)
 
     sales_rows = await session.execute(
         select(
-            sales_view.date.label("period"),
-            sales_view.total_revenue,
-            sales_view.total_discounts,
+            sales_period.label("period"),
+            func.sum(Sale.total).label("total_revenue"),
+            func.sum(Sale.discount).label("total_discounts"),
         )
         .where(*sales_conds)
-        .order_by(sales_view.date)
+        .group_by(sales_period)
+        .order_by(sales_period)
     )
 
     sales_map = {}
@@ -664,7 +668,7 @@ async def profit_loss(
 
     cogs_conds = [
         Sale.tenant_id == tid,
-        Sale.status != "voided",
+        Sale.status == "completed",
         cast(Sale.created_at, Date) >= d_from,
         cast(Sale.created_at, Date) <= d_to,
     ]

@@ -29,6 +29,7 @@ from app.taxes.calc import (
     DEFAULT_TAX_ACCOUNT,
     VAT_PAYABLE,
     TaxLine,
+    account_for,
     compute_taxes,
     default_account_for,
 )
@@ -121,6 +122,92 @@ class TestAccountComesFromTheTax:
         )
 
         assert calc.line_taxes[0][0]["account_code"] == DEFAULT_TAX_ACCOUNT
+
+    @pytest.mark.parametrize("name", ["VAT", "Value Added Tax", "VAT Payable"])
+    @pytest.mark.parametrize("account_code", [None, "2400"])
+    def test_recognized_vat_always_maps_to_vat_payable(self, name, account_code):
+        assert account_for({"name": name, "account_code": account_code}) == VAT_PAYABLE
+
+    def test_creating_vat_cannot_override_its_liability_account(self):
+        from app.taxes.schemas import TaxCreateCommand
+        from app.taxes.service import plan_create_tax
+
+        _, tax = plan_create_tax(
+            TaxCreateCommand(
+                tenant_id=TENANT,
+                name="VAT",
+                rate=7.5,
+                account_code="2400",
+            )
+        )
+
+        assert tax.account_code == VAT_PAYABLE
+
+    @pytest.mark.asyncio
+    async def test_updating_vat_cannot_restore_the_other_taxes_account(self):
+        from app.taxes.models import Tax
+        from app.taxes.repository import update_tax
+
+        tax = Tax(
+            id=uuid4(),
+            tenant_id=TENANT,
+            name="VAT",
+            rate=7.5,
+            account_code="2400",
+        )
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = tax
+        session = MagicMock()
+        session.execute = AsyncMock(return_value=result)
+        session.flush = AsyncMock()
+
+        await update_tax(session, tax.id, TENANT, account_code="2400")
+
+        assert tax.account_code == VAT_PAYABLE
+
+    @pytest.mark.asyncio
+    async def test_seeded_vat_saves_vat_payable(self):
+        from app.taxes.seed import seed_default_taxes
+
+        session = MagicMock()
+        session.add = MagicMock()
+        session.flush = AsyncMock()
+
+        with patch("app.taxes.seed.list_taxes", new=AsyncMock(return_value=[])):
+            await seed_default_taxes(TENANT, session)
+
+        assert session.add.call_args.args[0].account_code == VAT_PAYABLE
+
+    @pytest.mark.asyncio
+    async def test_product_resolution_normalizes_vat_and_keeps_other_tax_default(self):
+        from app.taxes.models import Tax
+
+        product_id = uuid4()
+        vat = Tax(
+            id=uuid4(),
+            tenant_id=TENANT,
+            name="VAT",
+            rate=7.5,
+            account_code="2400",
+        )
+        other = Tax(
+            id=uuid4(), tenant_id=TENANT, name="Levy", rate=5, account_code=None
+        )
+        products = MagicMock()
+        products.all.return_value = [
+            (product_id, False, [str(vat.id), str(other.id)])
+        ]
+        active = MagicMock()
+        active.scalars.return_value = [vat, other]
+        session = MagicMock()
+        session.execute = AsyncMock(side_effect=[products, active])
+
+        resolved = await product_tax_map(session, TENANT, [product_id])
+
+        assert [tax["account_code"] for tax in resolved[str(product_id)]] == [
+            VAT_PAYABLE,
+            DEFAULT_TAX_ACCOUNT,
+        ]
 
 
 class TestSaleAndDocumentAgree:
@@ -225,6 +312,47 @@ class TestJournalBooksEachTaxWhereItBelongs:
         assert credits["2400"].credit == 250
         assert "VAT collected" in credits["2300"].description
         assert "Consumption tax collected" in credits["2400"].description
+
+    def test_legacy_vat_account_mapping_posts_to_vat_payable(self):
+        computed = compute_taxes(
+            [
+                TaxLine(
+                    qty=1,
+                    unit_price=5000,
+                    taxes=[
+                        {"name": "VAT", "rate": 7.5, "account_code": "2400"},
+                        {
+                            "name": "Consumption tax",
+                            "rate": 5,
+                            "account_code": "2400",
+                        },
+                    ],
+                )
+            ]
+        )
+        _, entries = self._journal(computed.breakdown, tax_amount=computed.total_tax)
+
+        credits = {entry.account_code: entry for entry in entries if entry.credit}
+        vat_credit = credits["2300"]
+        assert vat_credit.credit == 375
+        assert credits["2400"].credit == 250
+
+    def test_journal_planner_normalizes_legacy_vat_account_mapping(self):
+        _, entries = self._journal(
+            [
+                {"name": "VAT", "amount": 375, "account_code": "2400"},
+                {
+                    "name": "Consumption tax",
+                    "amount": 250,
+                    "account_code": "2400",
+                },
+            ],
+            tax_amount=625,
+        )
+
+        credits = {entry.account_code: entry for entry in entries if entry.credit}
+        assert credits["2300"].credit == 375
+        assert credits["2400"].credit == 250
 
     def test_revenue_is_net_of_tax_so_the_journals_still_balance(self):
         _, entries = self._journal(

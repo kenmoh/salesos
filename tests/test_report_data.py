@@ -37,11 +37,13 @@ from app.common.analytics import (
     cashier_performance,
     customer_insights,
     dashboard_summary,
+    document_summary,
     payment_breakdown,
     profit_loss,
     sales_summary,
 )
 from app.core.config import settings
+from app.documents.models import Document
 from app.payments.models import Payment
 from app.sales.models import Sale, SaleItem
 from app.stores.models import Store
@@ -567,6 +569,132 @@ class TestProfitLossEndToEnd:
                 assert other_pl["totals"]["cogs"] == 0.0
                 assert other_pl["totals"]["expenses"] == 30.0
                 assert other_pl["totals"]["net_profit"] == -30.0
+        finally:
+            await outer_transaction.rollback()
+            await conn.close()
+            await engine.dispose()
+
+
+class TestFreshSalesReports:
+    async def test_report_metrics_use_current_sales_without_view_refresh(self):
+        engine = create_async_engine(settings.admin_database_url or settings.database_url)
+        tenant = uuid4()
+        store = uuid4()
+        cashier = uuid4()
+        product = uuid4()
+        sale_id = uuid4()
+        now = datetime.now(UTC)
+        conn = await engine.connect()
+        outer_transaction = await conn.begin()
+
+        try:
+            async with conn.begin_nested():
+                await conn.execute(
+                    insert(Store).values(
+                        id=store, tenant_id=tenant, name="Fresh Reports Store"
+                    )
+                )
+                await conn.execute(
+                    insert(Product).values(
+                        id=product,
+                        tenant_id=tenant,
+                        public_id=uuid4().hex[:16],
+                        name="Fresh Report Item",
+                        cost_price=300,
+                        selling_price=1000,
+                    )
+                )
+                await conn.execute(
+                    insert(Sale).values(
+                        id=sale_id,
+                        tenant_id=tenant,
+                        sale_number=_sale_number(),
+                        status="completed",
+                        customer_name="Report Customer",
+                        store_id=store,
+                        cashier_id=cashier,
+                        subtotal=1000,
+                        discount=100,
+                        tax=75,
+                        total=975,
+                        amount_paid=975,
+                        created_at=now,
+                    )
+                )
+                await conn.execute(
+                    insert(SaleItem).values(
+                        id=uuid4(),
+                        sale_id=sale_id,
+                        product_id=product,
+                        product_name="Fresh Report Item",
+                        qty=2,
+                        unit_price=500,
+                        discount_pct=10,
+                        line_total=900,
+                    )
+                )
+                await conn.execute(
+                    insert(Document).values(
+                        id=uuid4(),
+                        tenant_id=tenant,
+                        doc_number=f"INV-{uuid4().hex[:16]}",
+                        doc_type="invoice",
+                        status="draft",
+                        customer_name="Report Customer",
+                        subtotal=1000,
+                        discount=100,
+                        tax=75,
+                        total=975,
+                        created_at=now,
+                    )
+                )
+
+            session_factory = async_sessionmaker(
+                bind=conn,
+                expire_on_commit=False,
+                join_transaction_mode="create_savepoint",
+            )
+            async with session_factory() as session:
+                dashboard = await dashboard_summary(
+                    session=session, tenant_id=str(tenant), days=30
+                )
+                assert dashboard["revenue"]["current"] == 975.0
+                assert dashboard["sales_count"]["current"] == 1
+                assert dashboard["avg_order_value"]["current"] == 975.0
+
+                sales = await sales_summary(
+                    session=session,
+                    tenant_id=str(tenant),
+                    from_date=FROM_DATE,
+                    to_date=TO_DATE,
+                )
+                assert sales["totals"] == {
+                    "revenue": 975.0,
+                    "sales_count": 1,
+                    "discount_total": 100.0,
+                    "tax_total": 75.0,
+                }
+                assert sales["items"][0]["avg_order_value"] == 975.0
+
+                pl = await profit_loss(
+                    session=session,
+                    tenant_id=str(tenant),
+                    from_date=FROM_DATE,
+                    to_date=TO_DATE,
+                )
+                assert pl["revenue"] == 975.0
+                assert pl["cost_of_goods"] == 600.0
+                assert pl["gross_profit"] == 375.0
+                assert pl["net_profit"] == 375.0
+
+                documents = await document_summary(
+                    session=session,
+                    tenant_id=str(tenant),
+                    from_date=FROM_DATE,
+                    to_date=TO_DATE,
+                )
+                assert documents["summary"]["total_documents"] == 1
+                assert documents["summary"]["total_amount"] == 975.0
         finally:
             await outer_transaction.rollback()
             await conn.close()
