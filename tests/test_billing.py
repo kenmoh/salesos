@@ -78,6 +78,9 @@ class FakeResult:
     def scalar(self):
         return self._scalar
 
+    def scalar_one(self):
+        return self._scalar
+
     def scalar_one_or_none(self):
         return self._scalar
 
@@ -173,6 +176,21 @@ class TestMoney:
     def test_quantizes_to_two_decimals(self):
         assert money("100") == Decimal("100.00")
         assert money(None) == Decimal("0.00")
+
+
+class TestEnsureSubscription:
+    @pytest.mark.asyncio
+    async def test_new_subscription_uses_free_plan(self):
+        tenant_id = uuid4()
+        free_plan = _plan(slug="free")
+        session = FakeSession(responses=[None, free_plan, None])
+
+        subscription = await ensure_subscription(session, tenant_id)
+
+        assert subscription.tenant_id == tenant_id
+        assert subscription.plan_id == free_plan.id
+        assert subscription.status == "active"
+        assert subscription in session.added
 
 
 class TestChangePlan:
@@ -1166,6 +1184,7 @@ async def test_plan_upgrade_link_uses_configured_provider(provider):
     subscription = SimpleNamespace(plan_id=uuid4())
     databases, state, create_intent = _paystack_intent_test_stubs()
     context_session = MagicMock()
+    context_session.scalar = AsyncMock(return_value=None)
     context_session.get = AsyncMock(return_value=None)
     context_session.commit = AsyncMock()
     context = SimpleNamespace(
