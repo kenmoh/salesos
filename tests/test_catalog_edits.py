@@ -280,6 +280,64 @@ class TestStoreProductEditReachesCatalog:
         stmt = catalog_session.execute.call_args[0][0]
         assert "unit" not in stmt.compile().params
 
+    async def test_product_detail_includes_editable_description_and_tax_mode(self):
+        from types import SimpleNamespace
+
+        from app.common import bridge
+
+        inventory_session = _session()
+        catalog_session = _session()
+        balance_result = MagicMock()
+        balance_result.scalar_one_or_none.return_value = SimpleNamespace(
+            qty=10,
+            reserved_qty=2,
+            min_stock_level=1,
+            unit_cost=Decimal("5"),
+            deleted_at=None,
+        )
+        history_result = MagicMock()
+        history_result.scalars.return_value.all.return_value = []
+        inventory_session.execute = AsyncMock(
+            side_effect=[balance_result, history_result]
+        )
+
+        product_result = MagicMock()
+        product_result.one_or_none.return_value = SimpleNamespace(
+            public_id="prd_abc123",
+            name="Jasmine rice",
+            sku="RICE-50",
+            description="A 50kg bag of jasmine rice",
+            selling_price=Decimal("1500"),
+            cost_price=Decimal("1000"),
+            reorder_point=3,
+            image_url=None,
+            status="active",
+            qr_url=None,
+            tax_ids=[],
+            expiry_date=None,
+            expiry_warning_days=None,
+            block_sale_after_expiry=False,
+            auto_calc_tax=True,
+            category_id=None,
+            unit="kg",
+            category_name=None,
+        )
+        catalog_session.execute = AsyncMock(return_value=product_result)
+        sdb = MagicMock()
+        sdb.session.side_effect = [inventory_session, catalog_session]
+
+        with (
+            patch.object(bridge, "_get_sdb", return_value=sdb),
+            patch.object(bridge, "taxes_for_ids", AsyncMock(return_value=[])),
+        ):
+            product = await bridge.get_store_product(
+                str(TENANT), str(STORE), str(PRODUCT)
+            )
+
+        assert product["description"] == "A 50kg bag of jasmine rice"
+        assert product["unit"] == "kg"
+        assert product["auto_calc_tax"] is True
+
     async def test_an_unknown_category_is_rejected_before_writing(self):
         from app.common import bridge
         from app.stores import repository

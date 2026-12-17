@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 import app.billing.routes as billing_routes
 from app.billing.routes import platform_update_plan
-from app.billing.schemas import PlanOut, PlanUpdate
+from app.billing.schemas import PlanChangeRequest, PlanOut, PlanUpdate, UpgradeRequest
 
 
 class _Result:
@@ -74,6 +74,134 @@ async def test_platform_update_plan_eager_loads_response_relationships():
     loaded_relationships = {option.path[1].key for option in session.statement._with_options}
     assert loaded_relationships == {"fee_tiers", "plan_features"}
     assert PlanOut.model_validate(updated).fee_tiers == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("true", True), ("false", False), (None, False), ("invalid", False)],
+)
+async def test_free_only_mode_defaults_disabled_for_missing_or_invalid_values(value, expected):
+    setting = SimpleNamespace(value=value) if value is not None else None
+    session = SimpleNamespace(scalar=AsyncMock(return_value=setting))
+
+    assert await billing_routes._is_free_only_mode(session) is expected
+
+
+@pytest.mark.asyncio
+async def test_public_pricing_settings_returns_discount_and_free_only_mode():
+    session = SimpleNamespace(
+        scalar=AsyncMock(
+            side_effect=[
+                SimpleNamespace(value="12.5"),
+                SimpleNamespace(value="true"),
+            ]
+        )
+    )
+
+    settings = await billing_routes.public_pricing_settings(session)
+
+    assert settings == {"annual_discount_pct": 12.5, "free_only_mode": True}
+
+
+def _stub_plan_upgrade_services(monkeypatch, slug):
+    from app.billing import upgrade
+
+    plan = SimpleNamespace(
+        id=uuid4(),
+        slug=slug,
+        name=slug.title(),
+        monthly_price=Decimal("0.00") if slug == "free" else Decimal("1000.00"),
+    )
+    monkeypatch.setattr(upgrade, "resolve_plan", AsyncMock(return_value=plan))
+    monkeypatch.setattr(
+        upgrade,
+        "build_quote",
+        AsyncMock(return_value={"amount_due": 0}),
+    )
+    monkeypatch.setattr(upgrade, "apply_plan_upgrade", AsyncMock())
+    monkeypatch.setattr(
+        billing_routes.sub_service,
+        "change_plan",
+        AsyncMock(return_value=SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        billing_routes.sub_service,
+        "ensure_subscription",
+        AsyncMock(return_value=SimpleNamespace(plan_id=uuid4())),
+    )
+    return plan
+
+
+def _billing_context(setting_value):
+    setting = (
+        SimpleNamespace(value=setting_value) if setting_value is not None else None
+    )
+    session = SimpleNamespace(
+        scalar=AsyncMock(return_value=setting),
+        get=AsyncMock(return_value=SimpleNamespace(monthly_price=Decimal("0.00"))),
+        commit=AsyncMock(),
+    )
+    ctx = SimpleNamespace(
+        session=session,
+        user=SimpleNamespace(business_id=str(uuid4()), user_id=str(uuid4())),
+    )
+    return ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "payload"),
+    [
+        (billing_routes.tenant_change_plan, PlanChangeRequest(plan_slug="pro")),
+        (billing_routes.tenant_upgrade_quote, UpgradeRequest(plan="pro")),
+        (billing_routes.tenant_upgrade_pay, UpgradeRequest(plan="pro")),
+    ],
+)
+async def test_free_only_mode_rejects_paid_plan_requests(endpoint, payload, monkeypatch):
+    _stub_plan_upgrade_services(monkeypatch, "pro")
+    ctx = _billing_context("true")
+
+    with pytest.raises(HTTPException) as exc_info:
+        await endpoint(payload, ctx)
+
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.detail == "paid_plans_disabled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "payload"),
+    [
+        (billing_routes.tenant_change_plan, PlanChangeRequest(plan_slug="free")),
+        (billing_routes.tenant_upgrade_quote, UpgradeRequest(plan="free")),
+        (billing_routes.tenant_upgrade_pay, UpgradeRequest(plan="free")),
+    ],
+)
+async def test_free_only_mode_allows_free_plan_requests(endpoint, payload, monkeypatch):
+    _stub_plan_upgrade_services(monkeypatch, "free")
+    ctx = _billing_context("true")
+
+    await endpoint(payload, ctx)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "payload"),
+    [
+        (billing_routes.tenant_change_plan, PlanChangeRequest(plan_slug="pro")),
+        (billing_routes.tenant_upgrade_quote, UpgradeRequest(plan="pro")),
+        (billing_routes.tenant_upgrade_pay, UpgradeRequest(plan="pro")),
+    ],
+)
+@pytest.mark.parametrize("setting_value", ["false", None])
+async def test_disabled_or_missing_free_only_mode_allows_paid_requests(
+    endpoint, payload, setting_value, monkeypatch
+):
+    _stub_plan_upgrade_services(monkeypatch, "pro")
+    ctx = _billing_context(setting_value)
+
+    await endpoint(payload, ctx)
 
 
 @pytest.mark.asyncio

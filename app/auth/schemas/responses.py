@@ -149,6 +149,7 @@ class StoreProductListItem(_Base):
     public_id: str = ""
     name: str = ""
     sku: str | None = None
+    description: str | None = None
     selling_price: float = 0
     reorder_point: int = 0
     qty: float = 0
@@ -266,6 +267,7 @@ class StoreProductDetail(_Base):
     expiry_date: date | None = None
     expiry_warning_days: int | None = None
     block_sale_after_expiry: bool = False
+    auto_calc_tax: bool = False
     unit: str = "unit"
     taxes: list[dict] = []
     history: list[StockMovementItem] = []

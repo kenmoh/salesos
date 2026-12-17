@@ -1614,17 +1614,24 @@ class TestInventory:
             "id": "pid",
             "public_id": "prd_abc123",
             "name": "Widget",
+            "description": "A test product",
             "selling_price": 500,
             "qty": 20,
             "available": 20,
             "status": "active",
+            "auto_calc_tax": True,
+            "unit": "kg",
             "history": [],
         }
         resp = await client.get(
             "/inventory/00000000-0000-0000-0000-000000000001/products/pid"
         )
         assert resp.status_code == 200
-        assert resp.json()["data"]["public_id"] == "prd_abc123"
+        data = resp.json()["data"]
+        assert data["public_id"] == "prd_abc123"
+        assert data["description"] == "A test product"
+        assert data["unit"] == "kg"
+        assert data["auto_calc_tax"] is True
 
     async def test_store_products_category_filter_is_passed_to_bridge(self, client):
         category_id = "00000000-0000-0000-0000-000000000002"

@@ -3557,11 +3557,12 @@ async def get_store_product(
         from app.catalog.models import Product, Category
         prod_result = await session.execute(
             select(Product.id, Product.public_id, Product.name, Product.sku,
-                   Product.selling_price, Product.cost_price,
+                   Product.description, Product.selling_price, Product.cost_price,
                    Product.reorder_point, Product.image_url,
                    Product.status, Product.qr_url, Product.tax_ids,
                    Product.expiry_date, Product.expiry_warning_days,
-                   Product.block_sale_after_expiry, Product.category_id,
+                   Product.block_sale_after_expiry, Product.auto_calc_tax,
+                   Product.category_id,
                    Product.unit, Category.name.label("category_name"))
             .outerjoin(Category, Product.category_id == Category.id)
             .where(Product.id == UUID(product_id))
@@ -3589,6 +3590,7 @@ async def get_store_product(
         "public_id": row.public_id,
         "name": name,
         "sku": sku,
+        "description": row.description,
         "selling_price": selling_price,
         "cost_price": cost_price,
         "reorder_point": reorder_point,
@@ -3606,6 +3608,7 @@ async def get_store_product(
         "expiry_date": row.expiry_date.isoformat() if row.expiry_date else None,
         "expiry_warning_days": row.expiry_warning_days,
         "block_sale_after_expiry": row.block_sale_after_expiry,
+        "auto_calc_tax": row.auto_calc_tax,
         "taxes": taxes,
         "history": history,
         # A deleted store product keeps its quantity on the stock row, but the

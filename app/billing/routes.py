@@ -9,6 +9,7 @@ Three routers:
   (mounted directly at ``/pricing``).
 """
 
+import json
 from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Optional
@@ -70,6 +71,30 @@ from app.tenancy.models import Tenant
 platform_billing_router = APIRouter(prefix="/billing", tags=["Platform Billing"])
 tenant_billing_router = APIRouter(tags=["Tenant Billing"])
 public_pricing_router = APIRouter(prefix="/pricing", tags=["Public Pricing"])
+
+
+async def _get_platform_setting(session: AsyncSession, key: str) -> PlatformSetting | None:
+    return await session.scalar(
+        select(PlatformSetting).where(PlatformSetting.key == key)
+    )
+
+
+async def _is_free_only_mode(session: AsyncSession) -> bool:
+    setting = await _get_platform_setting(session, "free_only_mode")
+    if not setting:
+        return False
+    try:
+        return json.loads(setting.value) is True
+    except (TypeError, ValueError):
+        return False
+
+
+async def _ensure_paid_plan_allowed(session: AsyncSession, plan: SubscriptionPlan) -> None:
+    if plan.slug != "free" and await _is_free_only_mode(session):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="paid_plans_disabled",
+        )
 
 
 # ── Platform admin: require SUPER_ADMIN ─────────────────────────────────────
@@ -395,6 +420,7 @@ async def tenant_change_plan(payload: PlanChangeRequest, ctx: DbTenantDep):
     plan = await resolve_plan(ctx.session, payload.plan_slug)
     if not plan:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Plan not found")
+    await _ensure_paid_plan_allowed(ctx.session, plan)
     sub = await sub_service.change_plan(ctx.session, ctx.user.business_id, plan.slug)
     if sub is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Plan not found")
@@ -412,6 +438,7 @@ async def tenant_upgrade_quote(payload: UpgradeRequest, ctx: DbTenantDep):
     plan = await resolve_plan(ctx.session, payload.plan)
     if not plan:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Plan not found")
+    await _ensure_paid_plan_allowed(ctx.session, plan)
     sub = await sub_service.ensure_subscription(ctx.session, _UUID(ctx.user.business_id))
     quote = await build_quote(ctx.session, _UUID(ctx.user.business_id), plan, payload.interval, sub)
     return ok(quote)
@@ -433,6 +460,7 @@ async def tenant_upgrade_pay(payload: UpgradeRequest, ctx: DbTenantDep):
     plan = await upgrade_service.resolve_plan(ctx.session, payload.plan)
     if not plan:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Plan not found")
+    await _ensure_paid_plan_allowed(ctx.session, plan)
     sub = await sub_service.ensure_subscription(ctx.session, tenant_id)
     quote = await upgrade_service.build_quote(ctx.session, tenant_id, plan, payload.interval, sub)
 
@@ -878,15 +906,15 @@ async def public_list_plans(session: Annotated[AsyncSession, Depends(get_db)]):
 )
 async def public_pricing_settings(session: Annotated[AsyncSession, Depends(get_db)]):
     """Public-safe pricing settings for the landing page (no auth required)."""
-    result = await session.execute(
-        select(PlatformSetting).where(PlatformSetting.key == "annual_discount_pct")
-    )
-    setting = result.scalar_one_or_none()
+    setting = await _get_platform_setting(session, "annual_discount_pct")
     try:
         discount = float(setting.value) if setting and setting.value else 17.0
     except (ValueError, TypeError):
         discount = 17.0
-    return {"annual_discount_pct": discount}
+    return {
+        "annual_discount_pct": discount,
+        "free_only_mode": await _is_free_only_mode(session),
+    }
 
 
 @public_pricing_router.get(
