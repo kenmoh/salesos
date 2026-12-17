@@ -504,17 +504,21 @@ async def get_pin_status(ctx: DbTenantDep):
 async def set_supervisor_pin(payload: SetPinRequest, ctx: DbTenantDep):
     import re
     from datetime import UTC, datetime, timedelta
+    from uuid import UUID
 
-    from sqlalchemy import select as sa_select
     from sqlalchemy.dialects.postgresql import insert as pg_insert
 
     from app.core.config import settings
+    from app.core.dependencies import require_permission
     from app.core.security import hash_pin
     from app.identity.models import SupervisorPin
 
     pin = payload.pin.strip()
     if not re.match(r"^\d{4,6}$", pin):
         raise HTTPException(status_code=400, detail="PIN must be 4-6 digits")
+
+    if not await ctx.user.min_role(session=ctx.session, role="owner"):
+        await require_permission("supervisor:manage")(ctx)
 
     pin_hashed = hash_pin(pin)
     now = datetime.now(UTC)
