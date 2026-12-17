@@ -149,7 +149,6 @@ class StoreProductListItem(_Base):
     public_id: str = ""
     name: str = ""
     sku: str | None = None
-    description: str | None = None
     selling_price: float = 0
     reorder_point: int = 0
     qty: float = 0
@@ -250,6 +249,7 @@ class StoreProductDetail(_Base):
     public_id: str = ""
     name: str = ""
     sku: str | None = None
+    description: str | None = None
     selling_price: float = 0
     cost_price: float = 0
     reorder_point: int = 0
