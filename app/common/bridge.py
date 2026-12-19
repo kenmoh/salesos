@@ -461,6 +461,7 @@ async def create_tenant(
                 "cart:read",
                 "cart:checkout",
                 "tips:read",
+                "sync:manage",
             ],
             "inventory": [
                 "auth:login",
@@ -486,6 +487,7 @@ async def create_tenant(
                 "warehouses:read",
                 "warehouses:update",
                 "reports:read",
+                "sync:manage",
             ],
             "viewer": [
                 "auth:login",
