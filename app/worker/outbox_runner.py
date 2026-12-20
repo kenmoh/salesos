@@ -44,7 +44,7 @@ async def main():
     relay = OutboxRelay(
         publisher=publisher,
         database_url=db_url,
-        poll_interval=5.0,
+        poll_interval=20.0,  # 4x fewer queries; events still relay within 20s
         batch_size=50,
     )
 
