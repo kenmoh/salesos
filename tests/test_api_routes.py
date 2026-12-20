@@ -1800,23 +1800,37 @@ class TestPayments:
         assert "data" in resp.json()
 
     async def test_card_payment(self, client):
+        from app.common import bridge
+
+        sale_id = "00000000-0000-0000-0000-000000000001"
+        bridge.record_payment.return_value = {
+            "payment_id": str(uuid4()),
+            "sale_id": sale_id,
+            "method": "card",
+            "amount": 5000.0,
+            "payment_status": "completed",
+            "sale_status": "completed",
+            "total": 5000.0,
+            "amount_paid": 5000.0,
+            "balance": 0.0,
+        }
         resp = await client.post(
             f"{self.ROUTE}/card",
             json={
-                "sale_id": "00000000-0000-0000-0000-000000000001",
+                "sale_id": sale_id,
                 "amount": 5000,
-                "customer_email": "c@c.com",
-                "customer_name": "Test Customer",
             },
         )
         assert resp.status_code == 200
         data = resp.json()
         assert "data" in data
-        assert "payment_url" in data["data"]
-        assert "qr_code_base64" in data["data"]
-        assert "tx_ref" in data["data"]
+        assert data["data"]["method"] == "card"
         assert data["data"]["amount"] == 5000.0
-        assert data["data"]["status"] == "pending"
+        assert data["data"]["status"] == "completed"
+        assert data["data"]["sale_status"] == "completed"
+        bridge.record_payment.assert_awaited_once()
+        assert bridge.record_payment.await_args.kwargs["method"] == "card"
+        bridge.initiate_card_payment.assert_not_awaited()
 
     async def test_transfer_payment(self, client):
         resp = await client.post(

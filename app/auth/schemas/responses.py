@@ -654,13 +654,12 @@ class CardPaymentResult(_Base):
     payment_id: str = ""
     sale_id: str = ""
     amount: float = 0
-    status: str = "pending"
+    status: str = "completed"
     method: str = "card"
-    flutterwave_ref: str | None = None
-    payment_link: str | None = None
-    payment_url: str | None = None
-    qr_code_base64: str | None = None
-    tx_ref: str | None = None
+    sale_status: str | None = None
+    total: float | None = None
+    amount_paid: float | None = None
+    balance: float | None = None
 
 
 class TransferPaymentResult(_Base):

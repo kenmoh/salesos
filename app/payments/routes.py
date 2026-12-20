@@ -36,11 +36,9 @@ class CashPayment(BaseModel):
     amount: Decimal
 
 
-class CardPaymentInit(BaseModel):
+class CardPaymentRecord(BaseModel):
     sale_id: str
     amount: Decimal
-    customer_email: str
-    customer_name: str | None = None
 
 
 class TransferPaymentInit(BaseModel):
@@ -103,16 +101,16 @@ async def cash(payload: CashPayment, ctx: TenantDep):
     response_model=DataResponse[CardPaymentResult],
     dependencies=[Depends(require_permission("payments:create"))],
 )
-async def card(payload: CardPaymentInit, ctx: TenantDep):
-    return ok(
-        await bridge.initiate_card_payment(
-            business_id=ctx.user.business_id,
-            sale_id=str(payload.sale_id),
-            amount=payload.amount,
-            customer_email=payload.customer_email,
-            customer_name=payload.customer_name,
-        )
+async def card(payload: CardPaymentRecord, ctx: TenantDep):
+    result = await bridge.record_payment(
+        business_id=ctx.user.business_id,
+        sale_id=str(payload.sale_id),
+        method="card",
+        amount=payload.amount,
+        reference=None,
+        recorded_by=ctx.user.user_id,
     )
+    return ok({**result, "status": result["payment_status"]})
 
 
 @router.post(
