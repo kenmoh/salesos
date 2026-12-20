@@ -10,9 +10,14 @@ from fastapi import HTTPException
 from app.contact import routes as contact_routes
 from app.platform import routes as platform_routes
 from app.platform.settings_values import (
+    DEFAULT_CONTACT_ADDRESS,
+    DEFAULT_CONTACT_PHONE,
+    DEFAULT_CONTACT_WHATSAPP,
     DEFAULT_SUPPORT_EMAIL,
+    decode_contact_value,
     decode_setting_value,
     decode_support_email,
+    get_contact_settings,
     get_support_email,
 )
 
@@ -46,15 +51,62 @@ async def test_get_support_email_reads_platform_setting():
 
 
 @pytest.mark.asyncio
-async def test_public_contact_settings_returns_support_email(monkeypatch):
+async def test_public_contact_settings_returns_all_contact_channels(monkeypatch):
     monkeypatch.setattr(
-        "app.platform.settings_values.get_support_email",
-        AsyncMock(return_value="help@example.com"),
+        "app.platform.settings_values.get_contact_settings",
+        AsyncMock(
+            return_value={
+                "support_email": "help@example.com",
+                "whatsapp": "+234 800 111 2222",
+                "phone": "+234 1 555 0000",
+                "address": "12 Broad Street, Lagos",
+            }
+        ),
     )
 
     response = await contact_routes.public_contact_settings(db=MagicMock())
 
-    assert response == {"message": "ok", "data": {"support_email": "help@example.com"}}
+    assert response == {
+        "message": "ok",
+        "data": {
+            "support_email": "help@example.com",
+            "whatsapp": "+234 800 111 2222",
+            "phone": "+234 1 555 0000",
+            "address": "12 Broad Street, Lagos",
+        },
+    }
+
+
+def test_decode_contact_value_falls_back_to_default():
+    assert decode_contact_value('"+234 800 111 2222"', DEFAULT_CONTACT_WHATSAPP) == (
+        "+234 800 111 2222"
+    )
+    assert decode_contact_value("+234 800 111 2222", DEFAULT_CONTACT_WHATSAPP) == (
+        "+234 800 111 2222"
+    )
+    assert decode_contact_value('"  +234 800 111 2222  "', DEFAULT_CONTACT_WHATSAPP) == (
+        "+234 800 111 2222"
+    )
+    assert decode_contact_value('""', DEFAULT_CONTACT_PHONE) == DEFAULT_CONTACT_PHONE
+    assert decode_contact_value(None, DEFAULT_CONTACT_ADDRESS) == DEFAULT_CONTACT_ADDRESS
+
+
+@pytest.mark.asyncio
+async def test_get_contact_settings_reads_configured_values_and_defaults():
+    result = MagicMock()
+    result.all.return_value = [
+        ("contact_whatsapp", '" +234 800 111 2222 "'),
+        ("contact_address", "12 Broad Street, Lagos"),
+    ]
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=result)
+
+    assert await get_contact_settings(session) == {
+        "support_email": DEFAULT_SUPPORT_EMAIL,
+        "whatsapp": "+234 800 111 2222",
+        "phone": DEFAULT_CONTACT_PHONE,
+        "address": "12 Broad Street, Lagos",
+    }
 
 
 def test_public_contact_settings_route_is_registered():

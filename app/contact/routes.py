@@ -44,9 +44,9 @@ def _message_as_dict(msg) -> dict:
 @router.get("/settings")
 async def public_contact_settings(db=Depends(get_db)):
     """Public support contact details for the marketing site and emails."""
-    from app.platform.settings_values import get_support_email
+    from app.platform.settings_values import get_contact_settings
 
-    return ok({"support_email": await get_support_email(db)})
+    return ok(await get_contact_settings(db))
 
 
 @router.post("/messages", status_code=201, dependencies=[Depends(auth_rate_limit(5, 900))])
