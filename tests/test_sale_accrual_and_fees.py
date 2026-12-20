@@ -218,6 +218,38 @@ class TestFeeOnDocuments:
 
 
 class TestUnpaidSalesAreBooked:
+    def test_sale_journal_amounts_are_rounded_to_currency_precision(self):
+        _, entries = plan_sale_journal(
+            tenant_id=TENANT,
+            sale_id=SALE,
+            sale_number="SL-5",
+            sale_items=[
+                {
+                    "product_name": "x",
+                    "qty": 3,
+                    "unit_price": 0.1,
+                    "cost_price": 0.1,
+                }
+            ],
+            total=0.3,
+            discount=0.0,
+            tax_amount=0.1,
+            tax_lines=[{"name": "VAT", "amount": 0.1, "account_code": "2300"}],
+        )
+
+        amounts = {
+            entry.account_code: (entry.debit, entry.credit)
+            for entry in entries
+        }
+        assert amounts["1000"] == (0.3, 0)
+        assert amounts["4000"] == (0, 0.2)
+        assert amounts["2300"] == (0, 0.1)
+        assert amounts["5000"] == (0.3, 0)
+        assert amounts["1200"] == (0, 0.3)
+        assert sum(entry.debit for entry in entries) == sum(
+            entry.credit for entry in entries
+        )
+
     def test_an_unpaid_sale_debits_the_receivable_not_cash(self):
         journal, entries = plan_sale_journal(
             tenant_id=TENANT,

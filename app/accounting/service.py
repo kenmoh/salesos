@@ -25,9 +25,11 @@ Abbreviations Used in This Module
 """
 
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from app.common.events.outbox import OutboxWrite
+from app.common.money import quantize_naira
 from app.taxes.calc import account_code_for
 
 from .events import journal_posted_event
@@ -810,9 +812,21 @@ def plan_sale_journal(
     entries: list[JournalEntry] = []
     # Take the tax total from the breakdown when there is one, so the credit
     # legs and the revenue leg cannot drift apart by a rounding error.
+    total = float(quantize_naira(Decimal(str(total))))
     if tax_lines:
-        tax_amount = round(sum(float(t.get("amount") or 0) for t in tax_lines), 2)
-    revenue = total - tax_amount
+        tax_amount = float(
+            quantize_naira(
+                sum(
+                    (Decimal(str(t.get("amount") or 0)) for t in tax_lines),
+                    Decimal("0"),
+                )
+            )
+        )
+    else:
+        tax_amount = float(quantize_naira(Decimal(str(tax_amount))))
+    revenue = float(
+        quantize_naira(Decimal(str(total)) - Decimal(str(tax_amount)))
+    )
 
     is_bank = payment_method in ("card", "transfer")
     if settled:
@@ -861,9 +875,11 @@ def plan_sale_journal(
                 code = account_code_for(
                     str(line.get("name") or ""), line.get("account_code")
                 )
-                bucket = grouped.setdefault(code, {"amount": 0.0, "names": []})
-                bucket["amount"] = round(
-                    bucket["amount"] + float(line.get("amount") or 0), 2
+                bucket = grouped.setdefault(
+                    code, {"amount": Decimal("0"), "names": []}
+                )
+                bucket["amount"] = quantize_naira(
+                    bucket["amount"] + Decimal(str(line.get("amount") or 0))
                 )
                 name = str(line.get("name") or "Tax")
                 if name not in bucket["names"]:
@@ -877,11 +893,11 @@ def plan_sale_journal(
                     account_id=uuid4(),  # Resolved by bridge layer
                     account_code=code,
                     debit=0,
-                    credit=bucket["amount"],
+                    credit=float(bucket["amount"]),
                     description=f"{' + '.join(bucket['names'])} collected: {sale_number}",
                     type="liability",
                     status="draft",
-                    amount=bucket["amount"],
+                    amount=float(bucket["amount"]),
                 ))
         else:
             # No breakdown: a sale that predates per-line tax, or a caller that
@@ -901,10 +917,18 @@ def plan_sale_journal(
             ))
 
     # 3 & 4. COGS + Inventory (only if cost data available)
-    total_cost = sum(
-        float(item.get("cost_price", 0)) * float(item.get("qty", 0))
-        for item in sale_items
-        if item.get("cost_price")
+    total_cost = float(
+        quantize_naira(
+            sum(
+                (
+                    Decimal(str(item.get("cost_price", 0)))
+                    * Decimal(str(item.get("qty", 0)))
+                    for item in sale_items
+                    if item.get("cost_price")
+                ),
+                Decimal("0"),
+            )
+        )
     )
 
     if total_cost > 0:
