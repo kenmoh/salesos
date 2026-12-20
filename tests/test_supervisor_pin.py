@@ -6,7 +6,10 @@ Covers:
 - POST /cart/items/{id}/void — void with supervisor PIN
 """
 
+import json
 from collections.abc import AsyncGenerator
+from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -167,6 +170,62 @@ class TestPlanRemoveItemApprovedBy:
         )
         outbox = plan_remove_item(command, item)
         assert outbox[0].event.actor_id == actor
+
+
+class TestRemoveCartItemAudit:
+    async def test_delete_audit_details_are_serialized_for_text_column(self):
+        import app.common.bridge as bridge
+        from app.identity.models import AuthAuditLog
+
+        tenant_id = uuid4()
+        actor_id = uuid4()
+        item = SimpleNamespace(
+            id=uuid4(),
+            cart_id=uuid4(),
+            product_id=uuid4(),
+            name="Hennessy XO",
+            qty=Decimal("1.00"),
+            unit_price=Decimal("180000.00"),
+        )
+        cart_session = _make_cart_session()
+        cart_session.add = MagicMock()
+        identity_session = _make_cart_session()
+        identity_session.add = MagicMock()
+
+        def get_sdb(name):
+            sdb = MagicMock()
+            sdb.session.return_value = (
+                cart_session if name == "cart" else identity_session
+            )
+            return sdb
+
+        with (
+            patch.object(bridge, "_get_sdb", side_effect=get_sdb),
+            patch(
+                "app.cart.repository.get_cart_item",
+                new_callable=AsyncMock,
+                return_value=item,
+            ),
+            patch("app.cart.repository.remove_cart_item", new_callable=AsyncMock),
+            patch(
+                "app.cart.repository.get_cart_items",
+                new_callable=AsyncMock,
+                return_value=[SimpleNamespace()],
+            ),
+            patch("app.cart.service.plan_remove_item", return_value=[]),
+        ):
+            await bridge.remove_cart_item(
+                tenant_id=str(tenant_id),
+                item_id=str(item.id),
+                actor_id=str(actor_id),
+            )
+
+        audit = identity_session.add.call_args.args[0]
+        assert isinstance(audit, AuthAuditLog)
+        details = json.loads(audit.details)
+        assert details["qty"] == "1.00"
+        assert details["unit_price"] == "180000.00"
+        assert details["product_name"] == "Hennessy XO"
 
 
 # ── API Layer Tests ────────────────────────────────────────────────────────────

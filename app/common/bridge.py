@@ -7158,14 +7158,14 @@ async def remove_cart_item(tenant_id: str, item_id: str, actor_id: str | None = 
                         user_id=UUID(actor_id),
                         tenant_id=UUID(tenant_id),
                         action="cart_item_deleted",
-                        details={
+                        details=json.dumps({
                             "item_id": item_id,
                             "cart_id": str(item.cart_id),
                             "product_id": str(item.product_id),
                             "product_name": item.name,
-                            "qty": item.qty,
-                            "unit_price": item.unit_price,
-                        },
+                            "qty": str(item.qty),
+                            "unit_price": str(item.unit_price),
+                        }),
                     )
                 )
                 await audit_session.commit()
