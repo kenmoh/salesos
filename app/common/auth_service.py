@@ -43,6 +43,7 @@ from app.identity.models import User, Role, UserRole, Permission, RolePermission
 from app.identity.repository import log_auth_event
 from app.notifications.service import send_email
 from app.notifications.templates import render_password_reset_email
+from app.platform.settings_values import get_support_email
 from app.tenancy.models import Tenant
 
 logger = logging.getLogger("storeflow.auth")
@@ -418,11 +419,14 @@ async def forgot_password(*, session, email, req):
         f"{settings.web_app_url.rstrip('/')}/auth"
         f"?mode=reset&token={quote(reset_token, safe='')}"
     )
+    support_email = await get_support_email(session)
     try:
         sent = await send_email(
             to=user["email"],
             subject="Reset your StoreFlow password",
-            html_body=render_password_reset_email(reset_url, reset_token),
+            html_body=render_password_reset_email(
+                reset_url, reset_token, support_email=support_email
+            ),
         )
         if not sent:
             # ERROR, not WARNING: this is the difference between a reset
