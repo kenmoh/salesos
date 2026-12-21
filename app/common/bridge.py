@@ -2335,16 +2335,22 @@ async def create_store(
     return result.model_dump(mode="json")
 
 
-@cached(prefix="stores:list", ttl=300, key_func=lambda tenant_id, **kw: tenant_id)
-async def list_stores(tenant_id: str) -> list[dict]:
+@cached(
+    prefix="stores:list",
+    ttl=300,
+    key_func=lambda tenant_id, store_id=None: f"{tenant_id}:{store_id or 'all'}",
+)
+async def list_stores(tenant_id: str, store_id: str | None = None) -> list[dict]:
     """List all stores belonging to a tenant.
 
     Retrieves all stores from the inventory database for the given tenant,
-    including both retail outlets and warehouses.
+    including both retail outlets and warehouses. When ``store_id`` is given,
+    only that store is returned.
 
     Args:
         tenant_id: Unique identifier of the tenant whose stores are
             being listed.
+        store_id: Optional store identifier to limit the result.
 
     Returns:
         A list of store dictionaries, each containing ``id``, ``name``,
@@ -2354,7 +2360,11 @@ async def list_stores(tenant_id: str) -> list[dict]:
 
     sdb = _get_sdb("inventory")
     async with sdb.session() as session:
-        stores = await repo_list_stores(session, UUID(tenant_id))
+        stores = await repo_list_stores(
+            session,
+            UUID(tenant_id),
+            UUID(store_id) if store_id else None,
+        )
         return [
             {
                 "id": str(s.id),
@@ -2365,6 +2375,22 @@ async def list_stores(tenant_id: str) -> list[dict]:
             }
             for s in stores
         ]
+
+
+async def get_user_store_id(tenant_id: str, user_id: str) -> str | None:
+    """Return a user's assigned store, scoped to their tenant."""
+    from app.identity.models import User
+
+    sdb = _get_sdb("identity")
+    async with sdb.session() as session:
+        result = await session.execute(
+            select(User.store_id).where(
+                User.id == UUID(user_id),
+                User.tenant_id == UUID(tenant_id),
+            )
+        )
+        store_id = result.scalar_one_or_none()
+        return str(store_id) if store_id else None
 
 
 async def get_store(tenant_id: str, store_id: str) -> dict | None:

@@ -54,13 +54,23 @@ async def create_store(payload: StoreCreate, ctx: TenantDep):
 async def stores(ctx: TenantDep):
     from app.common.scope_cache import STORES, TENANT_SCOPE, scope_read
 
+    tenant_id = ctx.user.business_id
+    store_id = None
+    if not ctx.user.has_perm("stores:read_all"):
+        store_id = await bridge.get_user_store_id(
+            tenant_id=tenant_id,
+            user_id=ctx.user.user_id,
+        )
+        if not store_id:
+            return ok([])
+
     result = await scope_read(
-        tenant_id=ctx.user.business_id,
+        tenant_id=tenant_id,
         store_id=TENANT_SCOPE,
         scope=STORES,
-        fields={"list": ctx.user.business_id},
+        fields={"list": tenant_id, "store_id": store_id or "all"},
         ttl=300,
-        fetch=lambda: bridge.list_stores(tenant_id=ctx.user.business_id),
+        fetch=lambda: bridge.list_stores(tenant_id=tenant_id, store_id=store_id),
     )
     return ok(result)
 

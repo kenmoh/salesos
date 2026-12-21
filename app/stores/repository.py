@@ -22,12 +22,18 @@ async def get_store_by_id(session: AsyncSession, store_id: UUID) -> Store | None
     return result.scalar_one_or_none()
 
 
-async def list_stores(session: AsyncSession, tenant_id: UUID) -> list[Store]:
-    result = await session.execute(
-        select(Store)
-        .where(Store.tenant_id == tenant_id, Store.status == "active")
-        .order_by(Store.name)
+async def list_stores(
+    session: AsyncSession,
+    tenant_id: UUID,
+    store_id: UUID | None = None,
+) -> list[Store]:
+    query = select(Store).where(
+        Store.tenant_id == tenant_id,
+        Store.status == "active",
     )
+    if store_id is not None:
+        query = query.where(Store.id == store_id)
+    result = await session.execute(query.order_by(Store.name))
     return list(result.scalars().all())
 
 
