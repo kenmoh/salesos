@@ -1158,6 +1158,59 @@ async def list_platform_feedback(
 
 
 @router.get(
+    "/feedback/{feedback_id}",
+    dependencies=[Depends(require_platform_permission("platform:*"))],
+)
+async def get_platform_feedback(feedback_id: str, ctx: PlatformDep):
+    """Get a single feedback report across every tenant, with the requester
+    and their business. Platform admins only."""
+    from uuid import UUID
+
+    from app.feedback.models import FeedbackReport
+    from app.identity.models import User
+    from app.tenancy.models import Tenant
+
+    try:
+        fid = UUID(feedback_id)
+    except ValueError as exc:
+        from fastapi import HTTPException
+
+        raise HTTPException(400, "Invalid feedback ID") from exc
+
+    row = (
+        await ctx.session.execute(
+            select(FeedbackReport, User, Tenant)
+            .join(User, User.id == FeedbackReport.user_id)
+            .join(Tenant, Tenant.id == FeedbackReport.tenant_id)
+            .where(FeedbackReport.id == fid)
+        )
+    ).first()
+
+    if not row:
+        from fastapi import HTTPException
+
+        raise HTTPException(404, "Feedback report not found")
+
+    fr, u, t = row
+    return ok(
+        {
+            "id": str(fr.id),
+            "tenant_id": str(fr.tenant_id),
+            "tenant_name": t.business_name,
+            "user_id": str(fr.user_id),
+            "user_name": u.full_name,
+            "user_email": u.email,
+            "feedback_type": fr.feedback_type,
+            "title": fr.title,
+            "description": fr.description,
+            "status": fr.status,
+            "created_at": fr.created_at.isoformat() if fr.created_at else None,
+            "updated_at": fr.updated_at.isoformat() if fr.updated_at else None,
+        }
+    )
+
+
+@router.get(
     "/tenants/{tenant_id}", dependencies=[Depends(require_platform_permission("platform:*"))]
 )
 async def get_tenant(tenant_id: str, ctx: PlatformDep):
