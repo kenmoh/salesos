@@ -1089,6 +1089,75 @@ async def tenant_stats(ctx: PlatformDep):
 
 
 @router.get(
+    "/feedback", dependencies=[Depends(require_platform_permission("platform:*"))]
+)
+async def list_platform_feedback(
+    ctx: PlatformDep,
+    page: int = 1,
+    page_size: int = 50,
+    type_filter: str | None = None,
+    status_filter: str | None = None,
+    tenant_id: str | None = None,
+):
+    """List all feedback reports across every tenant, with the requester and
+    their business. Platform admins only.
+    """
+    from app.feedback.models import FeedbackReport
+    from app.identity.models import User
+    from app.tenancy.models import Tenant
+
+    base = (
+        select(FeedbackReport, User, Tenant)
+        .join(User, User.id == FeedbackReport.user_id)
+        .join(Tenant, Tenant.id == FeedbackReport.tenant_id)
+    )
+    count_base = select(func.count()).select_from(FeedbackReport)
+
+    if type_filter:
+        base = base.where(FeedbackReport.feedback_type == type_filter)
+        count_base = count_base.where(FeedbackReport.feedback_type == type_filter)
+    if status_filter:
+        base = base.where(FeedbackReport.status == status_filter)
+        count_base = count_base.where(FeedbackReport.status == status_filter)
+    if tenant_id:
+        base = base.where(FeedbackReport.tenant_id == UUID(tenant_id))
+        count_base = count_base.where(FeedbackReport.tenant_id == UUID(tenant_id))
+
+    total_result = await ctx.session.execute(count_base)
+    total = total_result.scalar() or 0
+
+    base = base.order_by(FeedbackReport.created_at.desc())
+    base = base.offset((page - 1) * page_size).limit(page_size)
+    result = await ctx.session.execute(base)
+    rows = result.all()
+
+    return ok(
+        {
+            "items": [
+                {
+                    "id": str(fr.id),
+                    "tenant_id": str(fr.tenant_id),
+                    "tenant_name": t.business_name,
+                    "user_id": str(fr.user_id),
+                    "user_name": u.full_name,
+                    "user_email": u.email,
+                    "feedback_type": fr.feedback_type,
+                    "title": fr.title,
+                    "description": fr.description,
+                    "status": fr.status,
+                    "created_at": fr.created_at.isoformat() if fr.created_at else None,
+                    "updated_at": fr.updated_at.isoformat() if fr.updated_at else None,
+                }
+                for fr, u, t in rows
+            ],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
+    )
+
+
+@router.get(
     "/tenants/{tenant_id}", dependencies=[Depends(require_platform_permission("platform:*"))]
 )
 async def get_tenant(tenant_id: str, ctx: PlatformDep):

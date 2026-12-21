@@ -6,14 +6,14 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-FeedbackType = Literal["bug", "feature"]
+FeedbackType = Literal["bug", "feature", "others"]
 FeedbackStatus = Literal["open", "in_progress", "resolved", "rejected"]
 
 
 class FeedbackReportCreate(BaseModel):
     """Schema for creating a new feedback report."""
 
-    type: FeedbackType
+    feedback_type: FeedbackType
     title: str = Field(..., min_length=3, max_length=255)
     description: str = Field(..., min_length=10, max_length=5000)
 
@@ -28,7 +28,7 @@ class FeedbackReportResponse(BaseModel):
     """Schema for a single feedback report in responses."""
 
     id: UUID
-    type: FeedbackType
+    feedback_type: FeedbackType
     title: str
     description: str
     status: FeedbackStatus

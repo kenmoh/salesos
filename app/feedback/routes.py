@@ -29,7 +29,7 @@ async def create_report(
     report = FeedbackReport(
         tenant_id=UUID(ctx.user.business_id),
         user_id=UUID(ctx.user.user_id),
-        type=payload.type,
+        feedback_type=payload.feedback_type,
         title=payload.title.strip(),
         description=payload.description.strip(),
     )
@@ -43,7 +43,7 @@ async def list_reports(
     ctx: DbTenantDep,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    type_filter: str | None = Query(None, alias="type"),
+    feedback_type_filter: str | None = Query(None, alias="type"),
     status_filter: str | None = None,
 ):
     """List feedback reports for the current tenant, newest first."""
@@ -52,9 +52,9 @@ async def list_reports(
         FeedbackReport.tenant_id == UUID(ctx.user.business_id)
     )
 
-    if type_filter:
-        base = base.where(FeedbackReport.type == type_filter)
-        count_base = count_base.where(FeedbackReport.type == type_filter)
+    if feedback_type_filter:
+        base = base.where(FeedbackReport.feedback_type == feedback_type_filter)
+        count_base = count_base.where(FeedbackReport.feedback_type == feedback_type_filter)
 
     if status_filter:
         base = base.where(FeedbackReport.status == status_filter)
