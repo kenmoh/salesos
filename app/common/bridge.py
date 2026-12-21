@@ -10349,6 +10349,7 @@ async def create_role_for_tenant(
             await set_role_permissions(session, role.id, resolved)
 
         await session.commit()
+        await cache.delete_pattern(f"sf:cache:roles:*:{tenant_id}*")
 
         return {
             "id": str(role.id),

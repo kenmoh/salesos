@@ -86,6 +86,8 @@ def permission_for_platform_route(method: str, path: str) -> str | None:
         return "platform:tenant_users:read" if method == "GET" else "platform:tenant_users:manage"
     if path.startswith("/platform/contact/"):
         return "platform:messages:read" if method == "GET" else "platform:messages:manage"
+    if path.startswith("/platform/feedback"):
+        return "platform:messages:read" if method == "GET" else "platform:messages:manage"
     if path.startswith("/platform/waitlist/"):
         return "platform:waitlist:read" if method == "GET" else "platform:waitlist:manage"
     if path.startswith("/platform/commissions") or path.startswith("/platform/fee-ledger"):
