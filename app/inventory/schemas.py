@@ -31,6 +31,7 @@ class TransferStockCommand(BaseModel):
     product_id: UUID
     from_store_id: UUID
     to_store_id: UUID
+    to_product_id: UUID
     qty: Decimal = Field(..., gt=0)
     notes: str | None = None
     created_by: UUID | None = None

@@ -154,7 +154,7 @@ def plan_transfer_stock(
     to_adjustment = StockAdjustment(
         id=uuid4(),
         tenant_id=command.tenant_id,
-        product_id=command.product_id,
+        product_id=command.to_product_id,
         store_id=command.to_store_id,
         reason="transfer_in",
         qty_change=qty,
@@ -170,7 +170,7 @@ def plan_transfer_stock(
         to_balance = StockBalance(
             id=uuid4(),
             tenant_id=command.tenant_id,
-            product_id=command.product_id,
+            product_id=command.to_product_id,
             store_id=command.to_store_id,
             qty=qty,
             reserved_qty=0,

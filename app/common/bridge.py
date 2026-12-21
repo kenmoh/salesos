@@ -4086,7 +4086,7 @@ async def transfer_stock(
         get_stock_balance,
         upsert_stock_balance,
     )
-    from app.stores.repository import get_store_with_tenant
+    from app.stores.repository import get_store_product, get_store_with_tenant
 
     sdb = _get_sdb("inventory")
     async with sdb.session() as session:
@@ -4109,7 +4109,23 @@ async def transfer_stock(
         if available < float(qty):
             raise ValueError(f"insufficient_stock:available_{available}")
 
-        to_balance = await get_stock_balance(session, UUID(product_id), UUID(to_store_id))
+        source_product = await get_store_product(
+            session,
+            UUID(from_store_id),
+            UUID(product_id),
+        )
+        if not source_product:
+            raise ValueError("source_product_not_found")
+
+        to_product_id = await _resolve_destination_product(
+            session,
+            UUID(tenant_id),
+            UUID(to_store_id),
+            UUID(from_store_id),
+            source_product.name,
+            UUID(product_id),
+        )
+        to_balance = await get_stock_balance(session, to_product_id, UUID(to_store_id))
 
         # Snapshot before the plan mutates the balances, for the movement log.
         from_before = Decimal(str(from_balance.qty))
@@ -4118,6 +4134,7 @@ async def transfer_stock(
         command = TransferStockCommand(
             tenant_id=UUID(tenant_id),
             product_id=UUID(product_id),
+            to_product_id=to_product_id,
             from_store_id=UUID(from_store_id),
             to_store_id=UUID(to_store_id),
             qty=qty,
@@ -4151,7 +4168,7 @@ async def transfer_stock(
         await _record_movement(
             session,
             tenant_id=UUID(tenant_id),
-            product_id=UUID(product_id),
+            product_id=to_product_id,
             store_id=UUID(to_store_id),
             movement_type="transfer_in",
             qty_change=qty,
@@ -4180,6 +4197,7 @@ async def transfer_stock(
                 "from_store_id": str(from_store_id),
                 "to_store_id": str(to_store_id),
                 "product_id": str(product_id),
+                "to_product_id": str(to_product_id),
                 "qty": float(qty),
                 "notes": notes,
             },

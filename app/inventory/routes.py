@@ -555,6 +555,8 @@ async def store_low_stock(store_id: str, ctx: DbTenantDep):
     dependencies=[Depends(require_permission("inventory:transfer"))],
 )
 async def distribute_stock(store_id: str, payload: StoreDistribute, ctx: TenantDep):
+    from app.billing.limits import PlanLimitError
+
     try:
         result = await bridge.transfer_stock(
             tenant_id=ctx.user.business_id,
@@ -566,6 +568,11 @@ async def distribute_stock(store_id: str, payload: StoreDistribute, ctx: TenantD
             created_by=ctx.user.user_id,
         )
         return ok(result)
+    except PlanLimitError as e:
+        raise HTTPException(
+            status_code=402,
+            detail=f"Product limit reached for this store ({e.limit} products). Upgrade your plan to add more.",
+        )
     except ValueError as e:
         detail = str(e)
         if detail == "source_store_not_found" or detail == "destination_store_not_found":
@@ -577,6 +584,8 @@ async def distribute_stock(store_id: str, payload: StoreDistribute, ctx: TenantD
                 status_code=404,
                 detail="No stock balance found for this product in source store",
             )
+        if detail == "source_product_not_found":
+            raise HTTPException(status_code=404, detail="Product not found in source store")
         if detail.startswith("insufficient_stock"):
             available = detail.rsplit("_", 1)[-1]
             raise HTTPException(
