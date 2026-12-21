@@ -14,6 +14,17 @@ import app.common.bridge as bridge
 router = APIRouter(prefix="/stores", tags=["Stores"])
 
 
+async def _require_store_list_permission(ctx: TenantDep) -> None:
+    if ctx.user.has_perm("stores:read") or ctx.user.has_perm(
+        "inventory:transfer_request"
+    ):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="Permission denied: 'stores:read' or 'inventory:transfer_request'",
+    )
+
+
 @router.post(
     "",
     status_code=201,
@@ -49,14 +60,17 @@ async def create_store(payload: StoreCreate, ctx: TenantDep):
 @router.get(
     "",
     response_model=DataResponse[list[StoreSummary]],
-    dependencies=[Depends(require_permission("stores:read"))],
+    dependencies=[Depends(_require_store_list_permission)],
 )
 async def stores(ctx: TenantDep):
     from app.common.scope_cache import STORES, TENANT_SCOPE, scope_read
 
     tenant_id = ctx.user.business_id
     store_id = None
-    if not ctx.user.has_perm("stores:read_all"):
+    can_read_all = ctx.user.has_perm("stores:read_all") or ctx.user.has_perm(
+        "inventory:transfer_request"
+    )
+    if not can_read_all:
         store_id = await bridge.get_user_store_id(
             tenant_id=tenant_id,
             user_id=ctx.user.user_id,
