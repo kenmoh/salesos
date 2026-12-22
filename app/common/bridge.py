@@ -8276,6 +8276,7 @@ async def record_payment(
             sale_balance = float(sale.total) - float(sale.amount_paid)
 
             pm = dict(sale.payment_methods) if sale.payment_methods else {}
+            pm[method] = float(amount)
             pm["compare_total"] = float(sale.amount_paid)
             sale.payment_methods = pm
 
