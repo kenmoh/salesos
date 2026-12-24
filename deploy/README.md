@@ -47,6 +47,22 @@ One-shot alternative after a fresh clone:
 sudo bash deploy/deploy_vm.sh
 ```
 
+## Product import templates
+
+After applying migrations to a database for the first time, upload and register
+the shared CSV and XLSX templates from the repository root:
+
+```
+uv run python -m scripts.upload_product_import_templates
+```
+
+Run this again whenever the generated templates change. It uploads the public
+Cloudinary assets and upserts their secure URLs into the database selected by
+`DATABASE_URL`. Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and
+`CLOUDINARY_SECRET` in the environment used for the command. The script is
+safe to rerun; the API reports templates as unavailable until both formats are
+registered.
+
 ## .env notes
 
 - `CELERY_RESULT_BACKEND` must end with `?ssl_cert_reqs=CERT_NONE`
