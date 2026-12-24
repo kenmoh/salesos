@@ -9902,15 +9902,6 @@ async def create_document(
 
         await assert_billing_headroom(session, UUID(tenant_id))
 
-        from app.billing.limits import (
-            DOCUMENTS_FEATURE_KEY,
-            count_tenant_documents,
-            enforce_limit,
-        )
-
-        doc_used = await count_tenant_documents(tenant_id, session)
-        await enforce_limit(tenant_id, DOCUMENTS_FEATURE_KEY, "document", doc_used, session)
-
         # Catalog lines take their taxes from the product; custom lines take
         # the ones picked for them. Both are resolved from the tenant's own
         # tax rows, so the client names a tax and never prices it.

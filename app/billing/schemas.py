@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Optional
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 
 # ── Plans ───────────────────────────────────────────────────────────────────
@@ -61,6 +61,14 @@ class PlanFeatureBase(BaseModel):
     limit_value: Optional[int] = None
     is_enabled: bool = True
     sort_order: int = 0
+
+    @model_validator(mode="after")
+    def remove_document_tier_cap(self):
+        if self.feature_key == "documents":
+            self.feature_label = "Documents"
+            self.feature_value = "No plan limit; charged per document"
+            self.limit_value = None
+        return self
 
 
 class PlanFeatureOut(PlanFeatureBase):

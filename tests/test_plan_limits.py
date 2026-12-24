@@ -18,6 +18,7 @@ from app.billing.limits import (
     feature_limit_for_tenant,
     parse_feature_limit,
 )
+from app.billing.schemas import PlanFeatureCreate
 from app.core.redis_client import cache_del
 
 
@@ -67,7 +68,7 @@ def _session(plan_id=None, limits=None, count=0):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "feature_key",
-    [STAFF_FEATURE_KEY, STORES_FEATURE_KEY, DOCUMENTS_FEATURE_KEY],
+    [STAFF_FEATURE_KEY, STORES_FEATURE_KEY],
 )
 async def test_feature_limit_for_each_key(feature_key):
     tenant = str(uuid4())
@@ -77,6 +78,35 @@ async def test_feature_limit_for_each_key(feature_key):
     session = _session(plan_id=plan_id, limits={plan_id: 7})
     assert await feature_limit_for_tenant(tenant, feature_key, session=session) == 7
     await cache_del(key)
+
+
+@pytest.mark.asyncio
+async def test_document_feature_limit_is_unlimited_even_when_plan_has_a_cap(monkeypatch):
+    tenant = str(uuid4())
+    session = _session(plan_id=uuid4())
+    cache_get = AsyncMock(return_value="7")
+    monkeypatch.setattr("app.billing.limits.cache_get", cache_get)
+
+    assert await feature_limit_for_tenant(
+        tenant, DOCUMENTS_FEATURE_KEY, session=session
+    ) is None
+
+    cache_get.assert_not_awaited()
+    session.execute.assert_not_awaited()
+
+
+def test_document_plan_feature_does_not_expose_a_tier_cap():
+    feature = PlanFeatureCreate(
+        plan_id=uuid4(),
+        feature_key=DOCUMENTS_FEATURE_KEY,
+        feature_label="Documents per month",
+        feature_value="20/month",
+        limit_value=20,
+    )
+
+    assert feature.feature_label == "Documents"
+    assert feature.feature_value == "No plan limit; charged per document"
+    assert feature.limit_value is None
 
 
 @pytest.mark.asyncio

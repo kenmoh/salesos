@@ -1,8 +1,9 @@
-"""Plan-feature-based quotas (products, users, stores, documents).
+"""Plan-feature-based quotas (products, users, and stores).
 
 The numeric cap lives in ``plan_features.limit_value`` when populated, else
 it is parsed from the human-readable ``feature_value`` (e.g. "20 users",
-"35/mo"). The tenant's current plan comes from
+"35/mo"). Documents are billed per creation and are not capped by plan tier.
+The tenant's current plan comes from
 ``merchant_subscriptions.plan_id`` — staged ``pending_plan_id`` changes do
 not take effect until the billing period rolls over.
 """
@@ -62,6 +63,9 @@ async def feature_limit_for_tenant(
     tenant_id: str, feature_key: str, session=None
 ) -> int | None:
     """The cap for a feature on the tenant's current plan (None = unlimited)."""
+    if feature_key == DOCUMENTS_FEATURE_KEY:
+        return None
+
     key = _CACHE_KEY.format(tenant_id=tenant_id, feature_key=feature_key)
     cached = await cache_get(key)
     if cached == "none":

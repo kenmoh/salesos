@@ -243,10 +243,14 @@ class TestDocumentCustomerCreation:
         monkeypatch.setattr(
             "app.billing.fees.assert_billing_headroom", AsyncMock()
         )
+        count_documents = AsyncMock(return_value=100)
+        enforce_document_limit = AsyncMock()
         monkeypatch.setattr(
-            "app.billing.limits.count_tenant_documents", AsyncMock(return_value=0)
+            "app.billing.limits.count_tenant_documents", count_documents
         )
-        monkeypatch.setattr("app.billing.limits.enforce_limit", AsyncMock())
+        monkeypatch.setattr(
+            "app.billing.limits.enforce_limit", enforce_document_limit
+        )
         monkeypatch.setattr(
             bridge,
             "_resolve_document_item_lines",
@@ -268,7 +272,10 @@ class TestDocumentCustomerCreation:
         monkeypatch.setattr(
             document_repository, "create_document_items", AsyncMock()
         )
-        monkeypatch.setattr("app.platform.fee_calculator.book_document_fee", AsyncMock())
+        book_document_fee = AsyncMock()
+        monkeypatch.setattr(
+            "app.platform.fee_calculator.book_document_fee", book_document_fee
+        )
 
         await bridge.create_document(
             tenant_id=str(tenant_id),
@@ -284,4 +291,7 @@ class TestDocumentCustomerCreation:
         assert resolve_customer.await_args.kwargs["tenant_id"] == tenant_id
         assert resolve_customer.await_args.kwargs["doc_type"] == "invoice"
         assert resolve_customer.await_args.kwargs["name"] == "Ada Lovelace"
+        count_documents.assert_not_awaited()
+        enforce_document_limit.assert_not_awaited()
+        book_document_fee.assert_awaited_once()
         session.commit.assert_awaited_once()
