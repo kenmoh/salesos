@@ -471,6 +471,10 @@ class TestTheStoredAssignmentIsJsonSerializable:
         with (
             patch.object(bridge, "_get_sdb", sdb),
             patch.object(bridge, "taxes_for_ids", AsyncMock(return_value=owned)),
+            patch(
+                "app.stores.sku.generate_unique_sku",
+                AsyncMock(return_value="THING-12345678"),
+            ),
             # The QR step uploads to Cloudinary; nothing here needs it.
             patch(
                 "app.catalog.cloudinary_upload.upload_qr_png", return_value={}
@@ -676,6 +680,10 @@ class TestTheDetailGroupsTheLinesByTax:
             patch(
                 "app.documents.repository.get_document_items",
                 AsyncMock(return_value=items),
+            ),
+            patch(
+                "app.documents.repository.get_receipt_source_fields",
+                AsyncMock(return_value={}),
             ),
         ):
             result = await bridge.get_document_by_id(

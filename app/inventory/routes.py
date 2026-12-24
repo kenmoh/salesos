@@ -1,6 +1,7 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import StreamingResponse
 
 from app.auth.schemas.responses import (
     CategoryCreated,
@@ -57,6 +58,17 @@ from app.inventory.product_import_templates import (
     ProductImportTemplates,
     build_product_import_field_guide,
 )
+from app.inventory.product_import import (
+    MAX_IMPORT_FILE_BYTES,
+    ProductImportFileError,
+    ProductImportStoreNotFound,
+    ProductImportValidation,
+    ProductImportValidationRequest,
+    create_product_import_row,
+    finish_product_import_row,
+    parse_product_import_file,
+    validate_product_import_rows,
+)
 
 router = APIRouter(prefix="/inventory", tags=["Inventory"])
 
@@ -89,6 +101,228 @@ async def product_import_templates(ctx: DbTenantDep):
         fields=build_product_import_field_guide(tenant_currency),
     )
     return ok(data)
+
+
+@router.post(
+    "/{store_id}/products/import/preview",
+    response_model=DataResponse[ProductImportValidation],
+    dependencies=[Depends(require_permission("inventory:write"))],
+)
+async def preview_product_import(
+    store_id: UUID,
+    ctx: DbTenantDep,
+    file: UploadFile = File(...),
+):
+    content = await file.read(MAX_IMPORT_FILE_BYTES + 1)
+    await file.close()
+    try:
+        rows = parse_product_import_file(file.filename, content)
+        prepared = await validate_product_import_rows(
+            ctx.session,
+            UUID(ctx.user.business_id),
+            store_id,
+            rows,
+        )
+    except ProductImportFileError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except ProductImportStoreNotFound as exc:
+        raise HTTPException(status_code=404, detail="Store not found") from exc
+    return ok(prepared.validation)
+
+
+@router.post(
+    "/{store_id}/products/import/validate",
+    response_model=DataResponse[ProductImportValidation],
+    dependencies=[Depends(require_permission("inventory:write"))],
+)
+async def validate_product_import(
+    store_id: UUID,
+    payload: ProductImportValidationRequest,
+    ctx: DbTenantDep,
+):
+    try:
+        prepared = await validate_product_import_rows(
+            ctx.session,
+            UUID(ctx.user.business_id),
+            store_id,
+            payload.rows,
+        )
+    except ProductImportStoreNotFound as exc:
+        raise HTTPException(status_code=404, detail="Store not found") from exc
+    return ok(prepared.validation)
+
+
+def _ndjson_event(event: dict) -> str:
+    import json
+
+    return json.dumps(event, ensure_ascii=False, default=str) + "\n"
+
+
+async def _product_import_events(prepared, *, tenant_id: UUID, store_id: UUID, actor_id: UUID):
+    import logging
+
+    logger = logging.getLogger(__name__)
+    total = len(prepared.rows)
+    counts = {"created": 0, "skipped": 0, "failed": 0}
+    processed = 0
+    yield _ndjson_event(
+        {"event": "started", "total": total, "processed": processed, **counts}
+    )
+
+    for row in prepared.rows:
+        source_row = row["source_row"]
+        name = row["values"].get("name") or ""
+        if row["status"] == "skipped":
+            counts["skipped"] += 1
+            processed += 1
+            yield _ndjson_event(
+                {
+                    "event": "skipped",
+                    "source_row": source_row,
+                    "name": name,
+                    "message": row["message"],
+                    "processed": processed,
+                    "total": total,
+                    **counts,
+                }
+            )
+            continue
+        if row["status"] != "ready":
+            counts["failed"] += 1
+            processed += 1
+            yield _ndjson_event(
+                {
+                    "event": "failed",
+                    "source_row": source_row,
+                    "name": name,
+                    "issues": [issue.model_dump() for issue in row["issues"]],
+                    "processed": processed,
+                    "total": total,
+                    **counts,
+                }
+            )
+            continue
+
+        yield _ndjson_event(
+            {
+                "event": "creating",
+                "source_row": source_row,
+                "name": name,
+                "processed": processed,
+                "total": total,
+                **counts,
+            }
+        )
+        try:
+            product_id, sku = await create_product_import_row(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                actor_id=actor_id,
+                values=row["values"],
+                category_id=row["category_id"],
+                tax_ids=row["tax_ids"],
+            )
+            await finish_product_import_row(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                product_id=product_id,
+            )
+            counts["created"] += 1
+            event = {
+                "event": "created",
+                "source_row": source_row,
+                "name": name,
+                "product_id": str(product_id),
+                "sku": sku,
+            }
+        except Exception:
+            logger.exception(
+                "Bulk product import row failed",
+                extra={
+                    "tenant_id": str(tenant_id),
+                    "store_id": str(store_id),
+                    "source_row": source_row,
+                },
+            )
+            counts["failed"] += 1
+            event = {
+                "event": "failed",
+                "source_row": source_row,
+                "name": name,
+                "message": "Product creation failed. Review this row and retry.",
+            }
+        processed += 1
+        yield _ndjson_event(
+            {**event, "processed": processed, "total": total, **counts}
+        )
+
+    yield _ndjson_event(
+        {"event": "complete", "processed": processed, "total": total, **counts}
+    )
+
+
+async def _product_import_stream(
+    prepared, *, tenant_id: UUID, store_id: UUID, actor_id: UUID, role: str
+):
+    from app.common.db.engine import reset_current_tenant, set_current_tenant
+
+    tokens = set_current_tenant(str(actor_id), str(tenant_id), role)
+    try:
+        async for event in _product_import_events(
+            prepared,
+            tenant_id=tenant_id,
+            store_id=store_id,
+            actor_id=actor_id,
+        ):
+            yield event
+    finally:
+        reset_current_tenant(tokens)
+
+
+@router.post(
+    "/{store_id}/products/import",
+    dependencies=[Depends(require_permission("inventory:write"))],
+)
+async def import_products(
+    store_id: UUID,
+    payload: ProductImportValidationRequest,
+    ctx: DbTenantDep,
+):
+    try:
+        prepared = await validate_product_import_rows(
+            ctx.session,
+            UUID(ctx.user.business_id),
+            store_id,
+            payload.rows,
+        )
+    except ProductImportStoreNotFound as exc:
+        raise HTTPException(status_code=404, detail="Store not found") from exc
+
+    validation = prepared.validation
+    if validation.capacity.remaining is not None and (
+        validation.capacity.requested > validation.capacity.remaining
+    ):
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "code": "product_limit_reached",
+                "message": "There is not enough product capacity for this import.",
+                "capacity": validation.capacity.model_dump(),
+            },
+        )
+    if validation.capacity.requested == 0:
+        raise HTTPException(status_code=422, detail="There are no valid new products to import.")
+
+    return StreamingResponse(
+        _product_import_stream(
+            prepared,
+            tenant_id=UUID(ctx.user.business_id),
+            store_id=store_id,
+            actor_id=UUID(ctx.user.user_id),
+            role=ctx.user.role,
+        ),
+        media_type="application/x-ndjson",
+    )
 
 
 @router.post(

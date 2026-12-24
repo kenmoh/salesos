@@ -31,6 +31,10 @@ async def test_initial_stock_writes_a_history_movement():
     with (
         patch.object(bridge, "_get_sdb", sdb),
         patch.object(bridge, "taxes_for_ids", AsyncMock(return_value=[])),
+        patch(
+            "app.stores.sku.generate_unique_sku",
+            AsyncMock(return_value="MILK-12345678"),
+        ),
         # The QR step uploads to Cloudinary; nothing here needs it.
         patch("app.catalog.cloudinary_upload.upload_qr_png", return_value={}),
     ):

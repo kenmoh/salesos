@@ -1,7 +1,7 @@
 # 0002. Bulk Product Import
 
 **Date**: 2026-12-11
-**Status**: Proposed
+**Status**: Accepted
 
 ## Summary
 

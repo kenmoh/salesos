@@ -964,6 +964,10 @@ async def create_products(
                 selling_price = Decimal(str(item["selling_price"]))
                 sku = item.get("sku")
                 category_id = item.get("category_id")
+                if not sku:
+                    from app.stores.sku import generate_unique_sku
+
+                    sku = await generate_unique_sku(session, UUID(tenant_id), name)
 
                 command = ProductCreateCommand(
                     tenant_id=UUID(tenant_id),
@@ -1042,7 +1046,9 @@ async def create_products(
             await enforce_store_product_limit(tenant_id, store_id, store_session)
             for result in products:
                 try:
-                    auto_sku = await generate_unique_sku(store_session, UUID(tenant_id))
+                    auto_sku = await generate_unique_sku(
+                        store_session, UUID(tenant_id), result.name
+                    )
                     store_product = StoreProduct(
                         tenant_id=UUID(tenant_id),
                         store_id=UUID(store_id),
@@ -3014,8 +3020,6 @@ async def create_product_for_store(
 
     tax_ids = [t for t in (tax_ids or [])]
     sdb_catalog = _get_sdb("catalog")
-    _random = generate_random_timestamp_string()
-    sku = f'{name}-{_random}'.upper().replace(" ", "")
     async with sdb_catalog.session() as session:
         # Refuse a tax the tenant does not own or has deactivated, before
         # anything is written: an unknown id would otherwise save as a
@@ -3030,6 +3034,9 @@ async def create_product_for_store(
         async with _get_sdb("stores").session() as limit_session:
             await enforce_store_product_limit(tenant_id, store_id, limit_session)
 
+        from app.stores.sku import generate_unique_sku
+
+        sku = await generate_unique_sku(session, UUID(tenant_id), name)
         product = Product(
             tenant_id=UUID(tenant_id),
             public_id=new_product_public_id(),
@@ -3331,7 +3338,7 @@ async def create_store_product(
         await enforce_store_product_limit(tenant_id, store_id, session)
 
         if not sku:
-            sku = await generate_unique_sku(session, UUID(tenant_id))
+            sku = await generate_unique_sku(session, UUID(tenant_id), name)
 
         store_product = StoreProduct(
             tenant_id=UUID(tenant_id),
@@ -4013,7 +4020,7 @@ async def sync_store_products(
                     reorder_point = 0
                     image_url = None
 
-                auto_sku = await generate_unique_sku(session, UUID(tenant_id))
+                auto_sku = await generate_unique_sku(session, UUID(tenant_id), name)
                 store_product = StoreProduct(
                     tenant_id=UUID(tenant_id),
                     store_id=UUID(target_store_id),
@@ -5127,7 +5134,7 @@ async def _resolve_destination_product(
                 await session.flush()
             category_id = category.id
 
-    sku = await generate_unique_sku(session, tenant_id)
+    sku = await generate_unique_sku(session, tenant_id, item_name)
     product = Product(
         tenant_id=tenant_id,
         public_id=new_product_public_id(),
